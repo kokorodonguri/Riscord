@@ -519,6 +519,7 @@ fn voice_index_matches_states_across_mixed_updates() {
                 self_deaf: i % 3 == 0,
                 self_stream: false,
                 user: None,
+                nick: None,
             });
         }
         tx.send(Event::VoiceStates(updates)).unwrap();
@@ -2082,6 +2083,7 @@ fn category_collapse_hides_normal_channels_and_keeps_selected_or_unread() {
             self_mute: false,
             self_deaf: false,
             self_stream: false,
+            nick: None,
         },
     );
     app.reindex_voice();

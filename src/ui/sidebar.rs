@@ -1265,9 +1265,10 @@ impl Root {
                     .into_any_element(),
             );
             for v in a.voice_members(&c.id) {
-                let u = v.user.clone().or_else(|| a.find_user(&v.user_id));
+                let u = a.voice_user(v);
                 let live = a.is_streaming(&v.user_id);
-                let extra = a.voice_row_info(v.guild_id.as_deref(), &v.user_id, u.as_ref());
+                let mut extra = a.voice_row_info(v.guild_id.as_deref(), &v.user_id, u.as_ref());
+                extra.name = Some(a.voice_name(v, u.as_ref()));
                 let mut row = voice_member_row(
                     u.as_ref(),
                     &v.user_id,

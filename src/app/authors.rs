@@ -99,6 +99,82 @@ impl App {
     }
 }
 
+/// ボイスの参加者。サーバー参加時（READY / GUILD_CREATE）の voice state には member が付かないので、
+/// 手元のメンバーから名前を引き、知らない人は op 8 で問い合わせる
+impl App {
+    fn guild_member(&self, gid: &str, user_id: &str) -> Option<&Member> {
+        self.members
+            .get(gid)?
+            .iter()
+            .find(|m| m.user.as_ref().is_some_and(|u| u.id == user_id))
+    }
+
+    /// ボイスの参加者のユーザー
+    pub fn voice_user(&self, v: &VoiceState) -> Option<User> {
+        v.user
+            .clone()
+            .or_else(|| {
+                let gid = v.guild_id.as_deref()?;
+                self.guild_member(gid, &v.user_id)?.user.clone()
+            })
+            .or_else(|| self.find_user(&v.user_id))
+    }
+
+    /// ボイスの参加者の表示名（EditUsers → ニックネーム → 表示名 → ユーザー名 → ID）
+    pub fn voice_name(&self, v: &VoiceState, user: Option<&User>) -> String {
+        if let Some(n) = self.bd_user_name(&v.user_id) {
+            return n;
+        }
+        let member = v
+            .guild_id
+            .as_deref()
+            .and_then(|g| self.guild_member(g, &v.user_id));
+        v.nick
+            .as_deref()
+            .or_else(|| member.and_then(|m| m.nick.as_deref()))
+            .or_else(|| user.map(User::display))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.user_id.clone())
+    }
+
+    /// 名前の分からないサーバーのボイス参加者を問い合わせる
+    pub(super) fn request_voice_members(&mut self, list: &[VoiceState]) {
+        let mut ask: HashMap<String, Vec<String>> = HashMap::new();
+        for v in list {
+            let Some(gid) = v.guild_id.as_deref() else {
+                continue;
+            };
+            if v.channel_id.is_none()
+                || v.user.is_some()
+                || self.guild_member(gid, &v.user_id).is_some()
+                || self.me.as_ref().is_some_and(|m| m.id == v.user_id)
+            {
+                continue;
+            }
+            if self
+                .requested_members
+                .entry(gid.to_owned())
+                .or_default()
+                .insert(v.user_id.clone())
+            {
+                ask.entry(gid.to_owned()).or_default().push(v.user_id.clone());
+            }
+        }
+        for (gid, ids) in ask {
+            for chunk in ids.chunks(MEMBER_REQUEST_CHUNK) {
+                self.send(Cmd::Gateway(net::request_guild_members(
+                    &gid,
+                    None,
+                    Some(chunk),
+                    0,
+                    false,
+                )));
+            }
+        }
+    }
+}
+
 fn patch(m: &mut Message, found: &HashMap<&str, &Member>) -> bool {
     if m.member.is_some() {
         return false;
@@ -218,5 +294,48 @@ mod tests {
         let mut dm = vec![msg("9", "u9")];
         app.fill_message_members("dm", &mut dm);
         assert!(dm[0].member.is_none() && rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn voice_members_without_member_get_names_from_guild_members() {
+        let mut app = App::default();
+        let (_, ev) = std::sync::mpsc::channel();
+        let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.backend = Some(Backend { cmd, ev });
+        app.members.insert("g1".into(), vec![member("u1", "nick1")]);
+        // READY / GUILD_CREATE の voice state には member が付かない
+        let vs = |u: &str| {
+            VoiceState::parse(
+                &serde_json::json!({"user_id": u, "channel_id": "v1"}),
+                Some("g1"),
+            )
+            .unwrap()
+        };
+        let (known, unknown) = (vs("u1"), vs("u2"));
+        let u = app.voice_user(&known);
+        assert_eq!(u.as_ref().map(|u| u.id.as_str()), Some("u1"));
+        assert_eq!(app.voice_name(&known, u.as_ref()), "nick1");
+        assert_eq!(app.voice_name(&unknown, None), "u2");
+        app.request_voice_members(&[known.clone(), unknown.clone(), unknown.clone()]);
+        let Cmd::Gateway(v) = rx.try_recv().unwrap() else {
+            panic!("op 8 を送る")
+        };
+        assert_eq!(v["d"]["user_ids"], serde_json::json!(["u2"]));
+        assert!(rx.try_recv().is_err());
+        // 届いたら名前が出る
+        app.members.get_mut("g1").unwrap().push(member("u2", ""));
+        let m2 = &mut app.members.get_mut("g1").unwrap()[1];
+        m2.nick = None;
+        m2.user.as_mut().unwrap().global_name = Some("表示名2".into());
+        let u = app.voice_user(&unknown);
+        assert_eq!(app.voice_name(&unknown, u.as_ref()), "表示名2");
+        // VOICE_STATE_UPDATE の member のニックネームを使う
+        let upd = VoiceState::parse(
+            &serde_json::json!({"user_id": "u3", "channel_id": "v1", "guild_id": "g1",
+                "member": {"nick": "n3", "user": {"id": "u3", "username": "name3"}}}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(app.voice_name(&upd, upd.user.as_ref()), "n3");
     }
 }

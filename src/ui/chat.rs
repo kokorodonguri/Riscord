@@ -1104,7 +1104,7 @@ impl Root {
             .map(|v| {
                 (
                     v.user_id.clone(),
-                    v.user.clone().or_else(|| a.find_user(&v.user_id)),
+                    a.voice_user(v),
                     v.self_mute || v.self_deaf,
                     false,
                 )

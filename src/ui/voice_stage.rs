@@ -90,6 +90,7 @@ pub fn tile_layout(n: usize, avail_w: f32, avail_h: f32) -> (usize, f32, f32) {
 struct Face {
     id: String,
     user: Option<User>,
+    name: String,
     mute: bool,
     deaf: bool,
     speaking: bool,
@@ -349,9 +350,14 @@ impl Root {
         let me = a.me.as_ref().map(|m| m.id.as_str());
         let faces: Vec<Face> = a
             .voice_members(cid)
-            .map(|v| Face {
+            .map(|v| {
+                let user = a.voice_user(v);
+                (v, a.voice_name(v, user.as_ref()), user)
+            })
+            .map(|(v, name, user)| Face {
                 id: v.user_id.clone(),
-                user: v.user.clone().or_else(|| a.find_user(&v.user_id)),
+                user,
+                name,
                 mute: v.self_mute,
                 deaf: v.self_deaf,
                 speaking: a.is_speaking(&v.user_id),
@@ -407,11 +413,7 @@ impl Root {
             .justify_center()
             .gap(z(GAP));
         for (i, f) in faces.into_iter().enumerate() {
-            let name = f
-                .user
-                .as_ref()
-                .map(|u| u.display().to_string())
-                .unwrap_or_else(|| f.id.clone());
+            let name = f.name.clone();
             let mut tag = div()
                 .absolute()
                 .left(z(8.0))

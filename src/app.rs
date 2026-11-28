@@ -3328,6 +3328,7 @@ impl App {
                     self.profiles.insert(key, st);
                 }
                 Event::VoiceStates(list) => {
+                    self.request_voice_members(&list);
                     for v in list {
                         self.plugin_voice_change(&v);
                         let previous = self

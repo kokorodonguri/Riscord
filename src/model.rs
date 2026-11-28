@@ -1021,6 +1021,8 @@ pub struct VoiceState {
     /// 画面共有（Go Live）中
     pub self_stream: bool,
     pub user: Option<User>,
+    /// サーバーでのニックネーム（VOICE_STATE_UPDATE の member に付いてくる）
+    pub nick: Option<String>,
 }
 
 impl VoiceState {
@@ -1037,6 +1039,7 @@ impl VoiceState {
                 || v["deaf"].as_bool().unwrap_or(false),
             self_stream: v["self_stream"].as_bool().unwrap_or(false),
             user,
+            nick: v["member"]["nick"].as_str().map(String::from),
         })
     }
 }

@@ -148,7 +148,6 @@ impl App {
             if v.channel_id.is_none()
                 || v.user.is_some()
                 || self.guild_member(gid, &v.user_id).is_some()
-                || self.me.as_ref().is_some_and(|m| m.id == v.user_id)
             {
                 continue;
             }
@@ -194,6 +193,11 @@ impl App {
         let Some(uid) = member.user.as_ref().map(|u| u.id.clone()) else {
             return;
         };
+        if let Some(voice) = self.voice_states.get_mut(&uid).filter(|v| v.guild_id.as_deref() == Some(gid))
+        {
+            voice.nick.clone_from(&member.nick);
+            voice.user.clone_from(&member.user);
+        }
         if let Some(list) = self.members.get_mut(gid) {
             if let Some(m) = list
                 .iter_mut()
@@ -316,6 +320,7 @@ mod tests {
         assert_eq!(u.as_ref().map(|u| u.id.as_str()), Some("u1"));
         assert_eq!(app.voice_name(&known, u.as_ref()), "nick1");
         assert_eq!(app.voice_name(&unknown, None), "u2");
+        app.me = member("u2", "").user;
         app.request_voice_members(&[known.clone(), unknown.clone(), unknown.clone()]);
         let Cmd::Gateway(v) = rx.try_recv().unwrap() else {
             panic!("op 8 を送る")
@@ -337,5 +342,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(app.voice_name(&upd, upd.user.as_ref()), "n3");
+        app.voice_states.insert("u3".into(), upd);
+        let mut updated = member("u3", "renamed");
+        for nick in [Some("renamed"), None] {
+            updated.nick = nick.map(str::to_owned);
+            app.apply_member_update("g1", updated.clone());
+            let voice = &app.voice_states["u3"];
+            let user = app.voice_user(voice).unwrap();
+            assert_eq!(app.voice_name(voice, Some(&user)), nick.unwrap_or(user.display()));
+        }
     }
 }

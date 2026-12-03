@@ -692,7 +692,9 @@ impl Embed {
 
     /// 何か表示するものがあるか
     pub fn visible(&self) -> bool {
-        self.media().is_some() || self.is_rich()
+        self.media().is_some()
+            || self.is_rich()
+            || (self.kind.as_deref() == Some("gifv") && self.video.is_some())
     }
 }
 
@@ -1145,6 +1147,7 @@ mod embed_tests {
             serde_json::json!({ "type": "gifv", "video": { "url": "https://example.com/a.mp4" } }),
         );
         assert!(other.animated_url().is_none());
+        assert!(other.visible());
         let img = parse(
             serde_json::json!({ "type": "image", "thumbnail": { "url": "https://media.tenor.com/SPmJqrVn0PEAAAAe/a.png" } }),
         );

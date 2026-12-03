@@ -2333,12 +2333,33 @@ impl Root {
             col = col.child(self.sticker(st));
         }
         for (i, e) in m.embeds.iter().enumerate() {
-            if let Some(md) = e.media() {
+            let gif = e
+                .animated_url()
+                .filter(|url| !matches!(imgs::get(url), Img::Failed));
+            if cfg!(target_os = "linux") && e.kind.as_deref() == Some("gifv") && gif.is_none() {
+                if let Some(video) = &e.video {
+                    let source = video.proxy_url.as_deref().unwrap_or(&video.url);
+                    let attachment = model::Attachment {
+                        filename: crate::download::name_from_url(&video.url),
+                        url: source.to_owned(),
+                        proxy_url: None,
+                        content_type: None,
+                        width: video.width,
+                        height: video.height,
+                        size: None,
+                    };
+                    col = col.child(self.video_attachment(
+                        &attachment,
+                        &m.channel_id,
+                        &format!("embed_{}_{i}", m.id),
+                        cx,
+                    ));
+                    continue;
+                }
+            }
+            if let Some(md) = e.media().or_else(|| e.video.as_ref().filter(|_| gif.is_some())) {
                 let size = fit_size(md.width, md.height, max).unwrap_or(max);
                 // GIF リンクは .gif 版を取って動かす。取れなかったら静止画に戻す
-                let gif = e
-                    .animated_url()
-                    .filter(|g| !matches!(imgs::get(g), Img::Failed));
                 let src = gif.unwrap_or_else(|| resized(md.proxy_url.as_deref(), &md.url, size));
                 let open = e.animated_url().unwrap_or_else(|| md.url.clone());
                 self.note_image(&src);

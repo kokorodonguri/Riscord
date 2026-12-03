@@ -632,6 +632,9 @@ pub fn fit_size(w: Option<u32>, h: Option<u32>, max: (f32, f32)) -> Option<(f32,
 
 /// Discordのメディアプロキシで縮小版を取る（GIFはアニメを残すため原寸）
 pub fn resized(proxy: Option<&str>, url: &str, size: (f32, f32)) -> String {
+    if url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".gif") {
+        return url.to_owned();
+    }
     let base = proxy.unwrap_or(url);
     let path = base.split(['?', '#']).next().unwrap_or("").to_lowercase();
     if base.contains("media.discordapp.net") && !path.ends_with(".gif") {

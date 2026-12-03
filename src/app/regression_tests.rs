@@ -2801,3 +2801,10 @@ fn end_poll_needs_two_clicks() {
     assert!(app.confirm_end_poll("c", "m"));
     assert!(app.end_poll_confirm.is_none());
 }
+
+#[test]
+fn gif_attachment_keeps_original_animation_url() {
+    let original = "https://cdn.discordapp.com/attachments/1/2/cat.GIF?sig=abc";
+    let proxy = "https://media.discordapp.net/attachments/1/2/cat.GIF?format=png";
+    assert_eq!(resized(Some(proxy), original, (100.0, 80.0)), original);
+}

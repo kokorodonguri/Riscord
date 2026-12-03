@@ -199,7 +199,13 @@ mod platform {
                 )
                 .into());
             }
-            Self::new_inner(channel, url, width, height, waker)
+            Self::new_inner(channel, url, width, height, waker, false)
+        }
+        pub fn gif(url: String, width: u32, height: u32, waker: Waker) -> Result<Self, String> {
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                return Err("Unsupported GIF URL".into());
+            }
+            Self::new_inner(String::new(), url, width, height, waker, true)
         }
         fn new_inner(
             channel: String,
@@ -207,6 +213,7 @@ mod platform {
             width: u32,
             height: u32,
             waker: Waker,
+            muted: bool,
         ) -> Result<Self, String> {
             gst::init().map_err(|e| {
                 tr!(
@@ -228,6 +235,7 @@ mod platform {
                 .max_buffers(1)
                 .drop(true)
                 .build();
+            let bus_waker = waker.clone();
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
@@ -240,6 +248,7 @@ mod platform {
                     .build(),
             );
             let pipeline = gst::ElementFactory::make("playbin")
+                .property("mute", muted)
                 .property("uri", &url)
                 .property("video-sink", &sink)
                 .build()
@@ -250,6 +259,16 @@ mod platform {
                         "无法创建视频播放器：{e}",
                     )
                 })?;
+            if muted {
+                if let Some(bus) = pipeline.bus() {
+                    bus.set_sync_handler(move |_, message| {
+                        if matches!(message.view(), gst::MessageView::Eos(_) | gst::MessageView::Error(_)) {
+                            bus_waker.wake_after(Duration::from_millis(16));
+                        }
+                        gst::BusSyncReply::Pass
+                    });
+                }
+            }
             #[cfg(test)]
             pipeline.set_property(
                 "audio-sink",
@@ -395,7 +414,7 @@ mod platform {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/video.mp4");
             let url = reqwest::Url::from_file_path(path).unwrap().to_string();
             let mut player =
-                Player::new_inner("channel".into(), url, 64, 48, Waker::default()).unwrap();
+                Player::new_inner("channel".into(), url, 64, 48, Waker::default(), false).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(8);
             while player.image.is_none()
                 && player.error.is_none()
@@ -486,7 +505,7 @@ mod platform {
             }
             assert!(preview.is_some(), "HTTP 動画のサムネイルが届きませんでした");
             assert!(awakened.load(Ordering::Relaxed));
-            let mut player = Player::new("channel".into(), url, 64, 48, Waker::default()).unwrap();
+            let mut player = Player::gif(url, 64, 48, Waker::default()).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(8);
             while player.image.is_none()
                 && player.error.is_none()

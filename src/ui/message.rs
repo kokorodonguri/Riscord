@@ -18,6 +18,43 @@ use crate::markdown as md;
 use crate::model::{self, Embed, Message, Role};
 use crate::net::Cmd;
 
+#[cfg(target_os = "linux")]
+#[derive(IntoElement)]
+struct InlineGif {
+    key: SharedString,
+    url: String,
+    size: (f32, f32),
+    waker: crate::wake::Waker,
+}
+
+#[cfg(target_os = "linux")]
+impl RenderOnce for InlineGif {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let (w, h) = self.size;
+        let state = window.use_keyed_state(self.key, cx, |_, _| {
+            crate::video::Player::gif(self.url, w as u32, h as u32, self.waker)
+        });
+        let mut view = div().w(z(w)).h(z(h)).rounded(z(8.0)).overflow_hidden();
+        let frame = state.update(cx, |result, _| {
+            let player = result.as_mut().map_err(|e| e.clone())?;
+            player.poll();
+            if player.ended {
+                player.toggle();
+            }
+            match &player.error {
+                Some(error) => Err(error.clone()),
+                None => Ok(player.image.clone()),
+            }
+        });
+        match frame {
+            Ok(Some(frame)) => view = view.child(img(frame).size_full().object_fit(ObjectFit::Contain)),
+            Ok(None) => view = view.child(spinner(20.0)),
+            Err(error) => view = view.child(text(error, 13.0, RED())),
+        }
+        view
+    }
+}
+
 const EMBED_MAX_W: f32 = 432.0;
 const EMBED_THUMB: f32 = 80.0;
 
@@ -2336,24 +2373,16 @@ impl Root {
             let gif = e
                 .animated_url()
                 .filter(|url| !matches!(imgs::get(url), Img::Failed));
-            if cfg!(target_os = "linux") && e.kind.as_deref() == Some("gifv") && gif.is_none() {
+            #[cfg(target_os = "linux")]
+            if e.kind.as_deref() == Some("gifv") && gif.is_none() {
                 if let Some(video) = &e.video {
-                    let source = video.proxy_url.as_deref().unwrap_or(&video.url);
-                    let attachment = model::Attachment {
-                        filename: crate::download::name_from_url(&video.url),
-                        url: source.to_owned(),
-                        proxy_url: None,
-                        content_type: None,
-                        width: video.width,
-                        height: video.height,
-                        size: None,
-                    };
-                    col = col.child(self.video_attachment(
-                        &attachment,
-                        &m.channel_id,
-                        &format!("embed_{}_{i}", m.id),
-                        cx,
-                    ));
+                    let url = video.proxy_url.as_deref().unwrap_or(&video.url);
+                    col = col.child(InlineGif {
+                        key: format!("gif-{}-{i}-{url}", m.id).into(),
+                        url: url.to_owned(),
+                        size: fit_size(video.width, video.height, max).unwrap_or(max),
+                        waker: self.app.waker.clone(),
+                    });
                     continue;
                 }
             }

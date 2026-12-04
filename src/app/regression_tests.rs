@@ -2808,3 +2808,22 @@ fn gif_attachment_keeps_original_animation_url() {
     let proxy = "https://media.discordapp.net/attachments/1/2/cat.GIF?format=png";
     assert_eq!(resized(Some(proxy), original, (100.0, 80.0)), original);
 }
+
+#[test]
+fn channel_visibility_survives_reload_and_respects_hidden_categories() {
+    let mut settings: Settings = serde_json::from_str("{}").unwrap();
+    let c: Channel = serde_json::from_value(serde_json::json!({
+        "id": "child", "type": 0, "parent_id": "category"
+    }))
+    .unwrap();
+    assert!(!settings.channel_hidden(&c));
+    settings.hidden_channels.insert("category".into());
+    let mut restored: Settings =
+        serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+    assert!(restored.channel_hidden(&c));
+    restored.hidden_channels.insert("child".into());
+    restored.hidden_channels.remove("category");
+    assert!(restored.channel_hidden(&c));
+    restored.hidden_channels.remove("child");
+    assert!(!restored.channel_hidden(&c));
+}

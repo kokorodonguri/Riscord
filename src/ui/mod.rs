@@ -373,6 +373,7 @@ pub struct Root {
     /// サーバーのメニューを、チャンネル一覧の上のサーバー名から開いた（見出しの下に出す）
     pub menu_from_header: bool,
     pub guild_notify_expanded: bool,
+    pub choosing_channels: bool,
     /// サーバー名の見出しの位置（描いたときに覚える。メニューを真下に出すため）
     pub guild_header_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub menu_folder: Option<String>,
@@ -1249,6 +1250,7 @@ impl Root {
             menu_guild: None,
             menu_from_header: false,
             guild_notify_expanded: false,
+            choosing_channels: false,
             guild_header_bounds: Rc::default(),
             menu_folder: None,
             menu_msg: None,

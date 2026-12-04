@@ -189,6 +189,8 @@ pub struct Settings {
     pub guild_folders: Vec<GuildFolder>,
     /// 閉じているチャンネルカテゴリ
     pub collapsed_categories: std::collections::BTreeSet<String>,
+    /// この端末のチャンネル一覧で非表示にした ID
+    pub hidden_channels: std::collections::BTreeSet<String>,
     /// ミュートしたチャンネルを隠すサーバー
     pub hide_muted_guilds: std::collections::BTreeSet<String>,
     /// サーバーごとに最後に開いたチャンネル（DM はキー ""）
@@ -196,6 +198,16 @@ pub struct Settings {
     /// チャンネル一覧・メンバー一覧の横幅（境界をドラッグして変える。0 は既定の幅）
     pub channel_pane_width: f32,
     pub member_pane_width: f32,
+}
+
+impl Settings {
+    pub fn channel_hidden(&self, channel: &Channel) -> bool {
+        self.hidden_channels.contains(&channel.id)
+            || channel
+                .parent_id
+                .as_ref()
+                .is_some_and(|id| self.hidden_channels.contains(id))
+    }
 }
 
 impl Default for Settings {
@@ -229,6 +241,7 @@ impl Default for Settings {
             guild_folders: Vec::new(),
             collapsed_categories: Default::default(),
             last_channels: Default::default(),
+            hidden_channels: Default::default(),
             hide_muted_guilds: Default::default(),
             channel_pane_width: PANE_DEFAULT,
             member_pane_width: PANE_DEFAULT,

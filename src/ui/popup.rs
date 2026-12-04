@@ -598,6 +598,85 @@ impl Root {
                 )
         };
 
+        if self.choosing_channels {
+            let mut list = div()
+                .id("channel-choices")
+                .max_h(z(320.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col();
+            for c in self
+                .app
+                .channels
+                .get(&gid)
+                .into_iter()
+                .flatten()
+                .filter(|c| {
+                    c.kind == crate::model::Channel::CATEGORY
+                        || c.is_text()
+                        || c.is_voice()
+                        || c.is_forum()
+                })
+            {
+                let id = c.id.clone();
+                let shown = !self.app.settings.hidden_channels.contains(&id);
+                let label = c.name.clone().unwrap_or_default();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(id.clone()))
+                        .flex_none()
+                        .h(z(32.0))
+                        .flex()
+                        .items_center()
+                        .px(z(8.0))
+                        .gap(z(8.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(HOVER()))
+                        .child(radio(shown))
+                        .child(line(label, 14.0, TEXT()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let hidden = &mut this.app.settings.hidden_channels;
+                            if !hidden.remove(&id) {
+                                hidden.insert(id.clone());
+                            }
+                            this.app.save_settings();
+                            cx.notify();
+                        })),
+                );
+            }
+            return Some(
+                col.child(list).child(
+                    item(
+                        "channels_done",
+                        IconName::Check,
+                        tr!("完了", "Done", "完成"),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        close(this);
+                        cx.notify();
+                    })),
+                ),
+            );
+        }
+        let channels_gid = gid.clone();
+        col = col.child(
+            item(
+                "choose_channels",
+                IconName::Settings,
+                tr!(
+                    "表示するチャンネルを選ぶ",
+                    "Choose Channels",
+                    "选择显示的频道"
+                ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.app.channels.contains_key(&channels_gid) {
+                    this.app.send(Cmd::LoadGuildChannels(channels_gid.clone()));
+                }
+                this.choosing_channels = true;
+                cx.notify();
+            })),
+        );
         // 画像のメニューに合わせ、頻繁に使う操作から順に並べる。
         let g1 = gid.clone();
         col = col.child(

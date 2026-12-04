@@ -752,6 +752,7 @@ impl Root {
                         this.menu = Some((PopMenu::Guild, ev.position));
                         this.menu_guild = Some(gid2.clone());
                         this.menu_from_header = false;
+                        this.choosing_channels = false;
                         this.guild_notify_expanded = false;
                         this.app.ensure_guild_channels(&gid2);
                         cx.stop_propagation();
@@ -862,6 +863,7 @@ impl Root {
                                 ));
                                 this.menu_guild = Some(gid.clone());
                                 this.menu_from_header = true;
+                                this.choosing_channels = false;
                                 this.guild_notify_expanded = false;
                             }
                             cx.notify();
@@ -1056,6 +1058,10 @@ impl Root {
                     let mut by_parent: HashMap<&str, Vec<&Channel>> = HashMap::new();
                     let mut cats: Vec<&Channel> = Vec::new();
                     for c in chs {
+                        if a.settings.channel_hidden(c)
+                        {
+                            continue;
+                        }
                         if c.kind == Channel::CATEGORY {
                             cats.push(c);
                         } else if c.is_text() || c.is_voice() || c.is_forum() {

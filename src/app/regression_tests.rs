@@ -2827,3 +2827,42 @@ fn channel_visibility_survives_reload_and_respects_hidden_categories() {
     restored.hidden_channels.remove("child");
     assert!(!restored.channel_hidden(&c));
 }
+
+#[test]
+fn waving_at_join_message_sends_sticker_reply_once() {
+    let mut app = bench_app(0);
+    let (_, ev) = std::sync::mpsc::channel();
+    let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    app.sel_guild = Some("g".into());
+    app.wave_to("c", "m");
+    app.wave_to("c", "m");
+    let Cmd::Api {
+        call: net::ApiCall::SendMessage { channel_id, body },
+        ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected sticker")
+    };
+    assert!(rx.try_recv().is_err(), "二度目は送らない");
+    assert_eq!(channel_id, "c");
+    assert_eq!(body["sticker_ids"][0], Message::WAVE_STICKER);
+    assert_eq!(body["message_reference"]["message_id"], "m");
+    assert_eq!(body["message_reference"]["guild_id"], "g");
+}
+
+#[test]
+fn join_message_variant_follows_timestamp() {
+    let m: Message = serde_json::from_value(serde_json::json!({
+        "id": ((13u64 * 1000 + 11) << 22).to_string(), "channel_id": "c", "type": 7,
+        "author": { "id": "1", "username": "a" }, "timestamp": "2026-01-01T00:00:00+00:00"
+    }))
+    .unwrap();
+    assert!(m.is_system_line());
+    // ID の時刻（Discord の起点 1420070400000 ms から）を文面の数で割った余り
+    assert_eq!(
+        m.join_variant(13),
+        ((13 * 1000 + 11 + 1_420_070_400_000u64) % 13) as usize
+    );
+    assert_eq!(m.join_variant(13), 3);
+}

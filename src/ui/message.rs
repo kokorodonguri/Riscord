@@ -47,7 +47,9 @@ impl RenderOnce for InlineGif {
             }
         });
         match frame {
-            Ok(Some(frame)) => view = view.child(img(frame).size_full().object_fit(ObjectFit::Contain)),
+            Ok(Some(frame)) => {
+                view = view.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+            }
             Ok(None) => view = view.child(spinner(20.0)),
             Err(error) => view = view.child(text(error, 13.0, RED())),
         }
@@ -92,11 +94,62 @@ pub fn row_layout_at(
     // 通話の記録は1行ずつ独立させる（前後の行とまとめない）
     let grouped = !new_day
         && !reply
-        && !m.is_call()
-        && !prev.is_some_and(Message::is_call)
+        && !m.is_system_line()
+        && !prev.is_some_and(Message::is_system_line)
         && prev.is_some_and(|p| p.author.id == m.author.id)
         && matches!((t, pt), (Some(a), Some(b)) if (a - b).num_minutes() < 7);
     (new_day, grouped, reply, compact)
+}
+
+/// 参加メッセージの文面（名前の前, 名前の後）。並びは公式クライアントと同じ（時刻で選ぶので変えない）
+fn join_lines() -> [(&'static str, &'static str); 13] {
+    match crate::i18n::lang() {
+        crate::i18n::Lang::Ja => [
+            ("", "がパーティーに加わりました。"),
+            ("", "がいます。"),
+            ("ようこそ、", "さん。ピザを持ってきてくれたんですよね？"),
+            ("野生の", "が現れた。"),
+            ("", "が降り立ちました。"),
+            ("", "がサーバーに滑り込みました。"),
+            ("", "が現れました！"),
+            ("ようこそ、", "さん。挨拶しましょう！"),
+            ("", "がサーバーに飛び乗りました。"),
+            ("みんな、", "を歓迎しましょう！"),
+            ("", "、来てくれてうれしいです。"),
+            ("", "、お会いできて何よりです。"),
+            ("やった、", "が来てくれました！"),
+        ],
+        crate::i18n::Lang::Zh => [
+            ("", " 加入了派对。"),
+            ("", " 来了。"),
+            ("欢迎 ", "。希望你带了披萨。"),
+            ("野生的 ", " 出现了。"),
+            ("", " 刚刚降落。"),
+            ("", " 刚刚滑进了服务器。"),
+            ("", " 刚刚现身！"),
+            ("欢迎 ", "。打个招呼吧！"),
+            ("", " 跳进了服务器。"),
+            ("大家欢迎 ", "！"),
+            ("很高兴你在这里，", "。"),
+            ("很高兴见到你，", "。"),
+            ("耶，", " 你来了！"),
+        ],
+        _ => [
+            ("", " joined the party."),
+            ("", " is here."),
+            ("Welcome, ", ". We hope you brought pizza."),
+            ("A wild ", " appeared."),
+            ("", " just landed."),
+            ("", " just slid into the server."),
+            ("", " just showed up!"),
+            ("Welcome ", ". Say hi!"),
+            ("", " hopped into the server."),
+            ("Everyone welcome ", "!"),
+            ("Glad you're here, ", "."),
+            ("Good to see you, ", "."),
+            ("Yay you made it, ", "!"),
+        ],
+    }
 }
 
 /// 通話の長さ（「数秒」「5分」「1時間20分」）
@@ -789,6 +842,9 @@ impl Root {
         if m.is_call() {
             return outer.child(self.call_row(m, name_col, compact, cx));
         }
+        if m.kind == Message::MEMBER_JOIN {
+            return outer.child(self.join_row(m, name_col, compact, cx));
+        }
         let mid = m.id.clone();
         let mut row = div()
             .id(SharedString::from(format!("msg{}", m.id)))
@@ -1198,6 +1254,88 @@ impl Root {
                 tr!(" が通話を開始しました", " started a call", " 发起了通话").to_string()
             }
         };
+        let ic = if missed {
+            IconName::PhoneOff
+        } else {
+            IconName::Phone
+        };
+        let color = if missed { MUTED() } else { GREEN() };
+        self.system_line(m, ic, color, String::new(), after, name_col, compact, cx)
+    }
+
+    /// サーバーへの参加（公式と同じ文面から1つ選ぶ）と「手を振って挨拶しましょう！」のボタン
+    fn join_row(
+        &mut self,
+        m: &Message,
+        name_col: Color32,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let lines = join_lines();
+        let (before, after) = lines[m.join_variant(lines.len())];
+        let line = self.system_line(
+            m,
+            IconName::ArrowRight,
+            GREEN(),
+            before.to_string(),
+            after.to_string(),
+            name_col,
+            compact,
+            cx,
+        );
+        let mine = self.app.me.as_ref().is_some_and(|u| u.id == m.author.id);
+        if mine || self.app.waved.contains(&m.id) {
+            return line;
+        }
+        let fs = self.app.settings.font_size;
+        let (cid, id) = (m.channel_id.clone(), m.id.clone());
+        let button = div()
+            .id(SharedString::from(format!("wave{}", m.id)))
+            .flex()
+            .items_center()
+            .gap(z(8.0))
+            .px(z(16.0))
+            .py(z(8.0))
+            .rounded(z(8.0))
+            .bg(WIDGET())
+            .hover(|s| s.bg(HOVER()))
+            .cursor_pointer()
+            .child(text("👋", fs + 4.0, TEXT()))
+            .child(text(
+                tr!(
+                    "手を振って挨拶しましょう！",
+                    "Wave to say hi!",
+                    "挥手打个招呼吧！"
+                ),
+                fs,
+                TEXT(),
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.app.wave_to(&cid, &id);
+                cx.notify();
+            }));
+        let pad = if compact {
+            COMPACT_PAD + COMPACT_TIME_W + COMPACT_GAP
+        } else {
+            16.0 + 40.0 + 16.0
+        };
+        line.flex_wrap()
+            .child(div().w_full().pl(z(pad)).pt(z(4.0)).flex().child(button))
+    }
+
+    /// システムの知らせの1行: アイコン・「before 名前 after」・時刻
+    #[allow(clippy::too_many_arguments)]
+    fn system_line(
+        &mut self,
+        m: &Message,
+        ic: IconName,
+        color: Color32,
+        before: String,
+        after: String,
+        name_col: Color32,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let author = m.author.clone();
         let fs = self.app.settings.font_size;
         let name = div()
@@ -1217,13 +1355,16 @@ impl Root {
                 cx.notify();
             }))
             .child(author_name(m).to_string());
-        let color = if missed { MUTED() } else { GREEN() };
         // アイコンは、ふつうの行のアバターの列（幅 40）の中央に置く
         let left = if compact {
             div().w(z(COMPACT_TIME_W)).flex_none().flex().justify_end()
         } else {
             div().w(z(40.0)).flex_none().flex().justify_center()
         };
+        let mut body = div().flex_1().min_w_0().flex().items_baseline();
+        if !before.is_empty() {
+            body = body.child(text(before, fs, MUTED()).flex_none());
+        }
         div()
             .w_full()
             .pt(z(if compact { 4.0 } else { 13.0 }))
@@ -1233,22 +1374,9 @@ impl Root {
             .flex()
             .items_center()
             .gap(z(if compact { COMPACT_GAP } else { 16.0 }))
-            .child(left.child(icon(
-                if missed {
-                    IconName::PhoneOff
-                } else {
-                    IconName::Phone
-                },
-                18.0,
-                color,
-            )))
+            .child(left.child(icon(ic, 18.0, color)))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_baseline()
-                    .child(name)
+                body.child(name)
                     .child(text(after, fs, MUTED()).flex_none())
                     .child(
                         text(fmt_time(&m.timestamp), 12.0, FAINT())
@@ -2386,7 +2514,10 @@ impl Root {
                     continue;
                 }
             }
-            if let Some(md) = e.media().or_else(|| e.video.as_ref().filter(|_| gif.is_some())) {
+            if let Some(md) = e
+                .media()
+                .or_else(|| e.video.as_ref().filter(|_| gif.is_some()))
+            {
                 let size = fit_size(md.width, md.height, max).unwrap_or(max);
                 // GIF リンクは .gif 版を取って動かす。取れなかったら静止画に戻す
                 let src = gif.unwrap_or_else(|| resized(md.proxy_url.as_deref(), &md.url, size));

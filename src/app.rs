@@ -645,7 +645,13 @@ pub fn fit_size(w: Option<u32>, h: Option<u32>, max: (f32, f32)) -> Option<(f32,
 
 /// Discordのメディアプロキシで縮小版を取る（GIFはアニメを残すため原寸）
 pub fn resized(proxy: Option<&str>, url: &str, size: (f32, f32)) -> String {
-    if url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".gif") {
+    if url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .ends_with(".gif")
+    {
         return url.to_owned();
     }
     let base = proxy.unwrap_or(url);
@@ -1599,6 +1605,8 @@ pub struct App {
     pub notify_clicked: crate::notify::Clicked,
     /// Cmd::Api に付ける番号
     pub next_api_id: u64,
+    /// 手を振って挨拶した参加メッセージの ID（ボタンを二度押せないように）
+    pub waved: HashSet<String>,
     /// 脱退の確認を出しているサーバー
     pub confirm_leave: Option<String>,
 
@@ -3718,6 +3726,25 @@ impl App {
     }
 
     /// REST API をどれでも呼ぶ。結果は on_api_result に届く。返り値はこの呼び出しの番号
+    /// 参加メッセージに返信の形で Wumpus のスタンプを送る（公式の「手を振って挨拶しましょう！」）
+    pub fn wave_to(&mut self, channel_id: &str, message_id: &str) {
+        if !self.waved.insert(message_id.to_string()) {
+            return;
+        }
+        let mut reference =
+            serde_json::json!({ "channel_id": channel_id, "message_id": message_id });
+        if let Some(g) = self.sel_guild.as_deref() {
+            reference["guild_id"] = g.into();
+        }
+        self.api(net::ApiCall::SendMessage {
+            channel_id: channel_id.to_string(),
+            body: serde_json::json!({
+                "sticker_ids": [Message::WAVE_STICKER],
+                "message_reference": reference,
+            }),
+        });
+    }
+
     pub fn api(&mut self, call: net::ApiCall) -> u64 {
         self.next_api_id += 1;
         let id = self.next_api_id;

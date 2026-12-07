@@ -1058,8 +1058,7 @@ impl Root {
                     let mut by_parent: HashMap<&str, Vec<&Channel>> = HashMap::new();
                     let mut cats: Vec<&Channel> = Vec::new();
                     for c in chs {
-                        if a.settings.channel_hidden(c)
-                        {
+                        if a.settings.channel_hidden(c) {
                             continue;
                         }
                         if c.kind == Channel::CATEGORY {

@@ -895,7 +895,7 @@ pub struct Message {
     /// 返信先（削除済みなら null）
     #[serde(default)]
     pub referenced_message: Option<Box<Message>>,
-    /// 3 = 通話の記録、19 = 返信
+    /// 3 = 通話の記録、7 = サーバーへの参加、19 = 返信
     #[serde(default, rename = "type")]
     pub kind: u8,
     /// 通話の記録（type 3 のときだけ付く）
@@ -1006,9 +1006,26 @@ pub struct CallInfo {
 
 impl Message {
     pub const CALL: u8 = 3;
+    pub const MEMBER_JOIN: u8 = 7;
+    /// 「手を振って挨拶」で送る Wumpus のスタンプ
+    pub const WAVE_STICKER: &'static str = "749054660769218631";
 
     pub fn is_call(&self) -> bool {
         self.kind == Self::CALL
+    }
+
+    /// 本文の代わりに1行の知らせとして描く、システムのメッセージ
+    pub fn is_system_line(&self) -> bool {
+        matches!(self.kind, Self::CALL | Self::MEMBER_JOIN)
+    }
+
+    /// 参加メッセージの文面をどれにするか。公式クライアントと同じく、送られた時刻（ミリ秒）を文面の数で割った余り
+    pub fn join_variant(&self, n: usize) -> usize {
+        let ms = self
+            .id
+            .parse::<u64>()
+            .map_or(0, |id| (id >> 22) + 1_420_070_400_000);
+        (ms % n.max(1) as u64) as usize
     }
 }
 

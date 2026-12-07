@@ -157,7 +157,9 @@ impl App {
                 .or_default()
                 .insert(v.user_id.clone())
             {
-                ask.entry(gid.to_owned()).or_default().push(v.user_id.clone());
+                ask.entry(gid.to_owned())
+                    .or_default()
+                    .push(v.user_id.clone());
             }
         }
         for (gid, ids) in ask {
@@ -193,7 +195,10 @@ impl App {
         let Some(uid) = member.user.as_ref().map(|u| u.id.clone()) else {
             return;
         };
-        if let Some(voice) = self.voice_states.get_mut(&uid).filter(|v| v.guild_id.as_deref() == Some(gid))
+        if let Some(voice) = self
+            .voice_states
+            .get_mut(&uid)
+            .filter(|v| v.guild_id.as_deref() == Some(gid))
         {
             voice.nick.clone_from(&member.nick);
             voice.user.clone_from(&member.user);
@@ -349,7 +354,10 @@ mod tests {
             app.apply_member_update("g1", updated.clone());
             let voice = &app.voice_states["u3"];
             let user = app.voice_user(voice).unwrap();
-            assert_eq!(app.voice_name(voice, Some(&user)), nick.unwrap_or(user.display()));
+            assert_eq!(
+                app.voice_name(voice, Some(&user)),
+                nick.unwrap_or(user.display())
+            );
         }
     }
 }

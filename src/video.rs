@@ -262,7 +262,10 @@ mod platform {
             if muted {
                 if let Some(bus) = pipeline.bus() {
                     bus.set_sync_handler(move |_, message| {
-                        if matches!(message.view(), gst::MessageView::Eos(_) | gst::MessageView::Error(_)) {
+                        if matches!(
+                            message.view(),
+                            gst::MessageView::Eos(_) | gst::MessageView::Error(_)
+                        ) {
                             bus_waker.wake_after(Duration::from_millis(16));
                         }
                         gst::BusSyncReply::Pass

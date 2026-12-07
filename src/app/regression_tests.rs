@@ -2866,3 +2866,24 @@ fn join_message_variant_follows_timestamp() {
     );
     assert_eq!(m.join_variant(13), 3);
 }
+
+#[test]
+fn tall_phone_screenshot_gets_more_height_in_chat() {
+    let max = (420.0, 320.0);
+    // 1080×2400 のスクショは枠の高さだけだと 144px 幅になって読めない
+    let (w, h) = crate::app::fit_media(Some(1080), Some(2400), max).unwrap();
+    assert_eq!(h, 560.0);
+    assert!(w > 240.0);
+    // 横長・正方形はこれまでどおり
+    assert_eq!(
+        crate::app::fit_media(Some(1920), Some(1080), max),
+        crate::app::fit_size(Some(1920), Some(1080), max)
+    );
+    assert_eq!(
+        crate::app::fit_media(Some(1000), Some(1000), max),
+        Some((320.0, 320.0))
+    );
+    // 大きい画像の設定でも 720 で止める
+    let (_, h) = crate::app::fit_media(Some(1080), Some(2400), (640.0, 480.0)).unwrap();
+    assert_eq!(h, 720.0);
+}

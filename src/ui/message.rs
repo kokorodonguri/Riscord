@@ -8,7 +8,7 @@ use gpui::*;
 
 use super::*;
 use crate::app::{
-    author_name, decoration_for, embed_big_media, emoji_url, find_links, fit_size, fmt_time,
+    author_name, decoration_for, embed_big_media, emoji_url, find_links, fit_media, fit_size, fmt_time,
     is_reply, local_dt, member_avatar_url, member_role_color, name_color, resized,
     resolve_mentions, rgb, split_emoji, user_avatar_url, Seg, StickerState,
 };
@@ -2462,7 +2462,7 @@ impl Root {
         }
         for (i, a) in m.attachments.iter().enumerate() {
             if a.is_image() {
-                let size = fit_size(a.width, a.height, max);
+                let size = fit_media(a.width, a.height, max);
                 let src = if self.app.plugins.on("uncompressed-images") {
                     a.url.clone()
                 } else {
@@ -2518,7 +2518,7 @@ impl Root {
                 .media()
                 .or_else(|| e.video.as_ref().filter(|_| gif.is_some()))
             {
-                let size = fit_size(md.width, md.height, max).unwrap_or(max);
+                let size = fit_media(md.width, md.height, max).unwrap_or(max);
                 // GIF リンクは .gif 版を取って動かす。取れなかったら静止画に戻す
                 let src = gif.unwrap_or_else(|| resized(md.proxy_url.as_deref(), &md.url, size));
                 let open = e.animated_url().unwrap_or_else(|| md.url.clone());

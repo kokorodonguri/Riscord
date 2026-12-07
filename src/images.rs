@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use crate::wake::Waker;
 
-/// 1フレームの最大画素数。表示は最大 420×320（高DPI で倍）なので、これより大きいものは縮める
-const MAX_FRAME_PIXELS: u32 = 840 * 640;
+/// 1フレームの最大画素数。表示は最大 640×480、縦長なら 324×720 ほど（高DPI で倍）なので、
+/// これより大きいものは縮める
+const MAX_FRAME_PIXELS: u32 = 1280 * 800;
 /// 背景画像（file://）はウィンドウいっぱいに敷くので大きめまで許す
 const MAX_BACKGROUND_PIXELS: u32 = 3840 * 2160;
 /// 1枚のアニメーションに使うメモリの上限。超えるならフレームを間引く

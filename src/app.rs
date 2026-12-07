@@ -643,6 +643,19 @@ pub fn fit_size(w: Option<u32>, h: Option<u32>, max: (f32, f32)) -> Option<(f32,
     Some((w * scale, h * scale))
 }
 
+/// チャット内の画像の大きさ。スマホのスクショのような縦長は、枠の高さのままだと
+/// 細すぎて読めないので、高さが幅の 1.5 倍を超えるものは高さを 1.75 倍（最大 720）まで伸ばす
+pub fn fit_media(w: Option<u32>, h: Option<u32>, max: (f32, f32)) -> Option<(f32, f32)> {
+    let (iw, ih) = (w? as f32, h? as f32);
+    let tall = iw > 0.0 && ih > iw * 1.5;
+    let max = if tall {
+        (max.0, (max.1 * 1.75).min(720.0).max(max.1))
+    } else {
+        max
+    };
+    fit_size(w, h, max)
+}
+
 /// Discordのメディアプロキシで縮小版を取る（GIFはアニメを残すため原寸）
 pub fn resized(proxy: Option<&str>, url: &str, size: (f32, f32)) -> String {
     if url

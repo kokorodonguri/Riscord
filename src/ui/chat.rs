@@ -444,10 +444,31 @@ impl Root {
             let w = (self.app.screen_w - 80.0).max(0.0);
             let h = (self.pane_h - 140.0).max(0.0);
             let picture = match crate::images::get_preview(&uri) {
-                crate::images::Img::Ready(image) => div()
-                    .w(z(w))
-                    .h(z(h))
-                    .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                crate::images::Img::Ready(image) => {
+                    // img は画像の縦横比を自分のレイアウトに付けるので、size_full だと
+                    // 幅から高さが決まり、縦長のスクショが枠からはみ出す。収まる大きさを先に決める
+                    let px = image.size(0);
+                    let (fw, fh) = crate::app::fit_size(
+                        Some(px.width.0 as u32),
+                        Some(px.height.0 as u32),
+                        (w, h),
+                    )
+                    .unwrap_or((w, h));
+                    // 小さい画像も枠いっぱいまで拡大して見せる
+                    let k = (w / fw).min(h / fh).max(1.0);
+                    div()
+                        .w(z(w))
+                        .h(z(h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(image)
+                                .w(z(fw * k))
+                                .h(z(fh * k))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                }
                 crate::images::Img::Pending => div()
                     .w(z(w))
                     .h(z(h))

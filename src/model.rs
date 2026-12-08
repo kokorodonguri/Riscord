@@ -892,6 +892,8 @@ pub struct Message {
     pub embeds: Vec<Embed>,
     #[serde(default)]
     pub poll: Option<Poll>,
+    #[serde(default)]
+    pub message_snapshots: Vec<MessageSnapshot>,
     /// 返信先（削除済みなら null）
     #[serde(default)]
     pub referenced_message: Option<Box<Message>>,
@@ -910,6 +912,40 @@ pub struct Message {
     /// MessageLogger の記録（削除済み・編集前の本文）。Discord からは来ない
     #[serde(skip)]
     pub log: Option<Box<LogMark>>,
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    #[test]
+    fn forwarded_snapshot_preserves_content_and_attachments() {
+        let snapshot: super::MessageSnapshot = serde_json::from_value(serde_json::json!({
+            "message": {"content": "forwarded text", "attachments": [{
+                "id": "1", "filename": "pack.ktpack", "url": "https://example.com/pack", "size": 42
+            }]}
+        }))
+        .unwrap();
+        assert_eq!(snapshot.message.content, "forwarded text");
+        assert_eq!(snapshot.message.attachments[0].filename, "pack.ktpack");
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
+pub struct MessageSnapshot {
+    pub message: SnapshotMessage,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
+pub struct SnapshotMessage {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub embeds: Vec<Embed>,
+    #[serde(default)]
+    pub sticker_items: Vec<StickerItem>,
+    #[serde(default)]
+    pub mentions: Vec<User>,
 }
 
 /// MESSAGE_UPDATE で届いた、本文・埋め込み・ピン以外の変更。届いた項目だけ Some

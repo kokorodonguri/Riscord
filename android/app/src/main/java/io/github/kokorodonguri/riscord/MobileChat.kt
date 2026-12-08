@@ -169,6 +169,27 @@ import java.time.Duration
                     }
                 }
             }
+            message.optJSONArray("message_snapshots")?.objects()?.forEach { snapshot ->
+                snapshot.optJSONObject("message")?.let { forwarded ->
+                    Column(Modifier.fillMaxWidth().padding(top=6.dp).border(1.dp, MobileMuted.copy(alpha=.35f), RoundedCornerShape(8.dp)).padding(10.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                        Text(tr("転送済み","Forwarded","已转发"),fontSize=12.sp,color=MobileMuted)
+                        val forwardedContent=displayContent(forwarded)
+                        if(forwardedContent.isNotBlank()) Text(richMessage(forwardedContent),fontSize=15.sp,lineHeight=22.sp)
+                        forwarded.optJSONArray("attachments")?.objects()?.forEach { attachment ->
+                            if(attachment.optString("content_type").startsWith("image/")) {
+                                AsyncImage(attachment.nonNull("proxy_url") ?: attachment.optString("url"),attachment.optString("filename"),Modifier.fillMaxWidth().heightIn(max=300.dp).clickable {openUrl(context,attachment.optString("url"))},contentScale=androidx.compose.ui.layout.ContentScale.Fit)
+                            } else Surface(onClick={openUrl(context,attachment.optString("url"))},shape=RoundedCornerShape(12.dp),color=MobileRaised,modifier=Modifier.fillMaxWidth()) {
+                                Row(Modifier.padding(12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {MobileIcon(Glyph.File,tint=MobileMuted);Text(attachment.optString("filename"),Modifier.weight(1f),fontSize=13.sp);MobileIcon(Glyph.Download,tint=MobileMuted)}
+                            }
+                        }
+                        forwarded.optJSONArray("embeds")?.objects()?.forEach { embed ->
+                            embed.nonNull("title")?.let { Text(it,fontWeight=FontWeight.SemiBold,color=MobileAccent) }
+                            embed.nonNull("description")?.let { Text(it,fontSize=13.sp) }
+                            (embed.optJSONObject("image") ?: embed.optJSONObject("thumbnail"))?.nonNull("proxy_url")?.let { AsyncImage(it,null,Modifier.fillMaxWidth().heightIn(max=220.dp)) }
+                        }
+                    }
+                }
+            }
             val reactions=message.optJSONArray("reactions")?.objects().orEmpty()
             if(reactions.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()).padding(top=5.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                 reactions.forEach {reaction->Surface(onClick={onReaction(reaction)},shape=RoundedCornerShape(8.dp),color=if(reaction.optBoolean("me")) MobileAccent.copy(alpha=.2f) else MobileRaised) {

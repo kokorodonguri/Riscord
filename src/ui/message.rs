@@ -8,8 +8,8 @@ use gpui::*;
 
 use super::*;
 use crate::app::{
-    author_name, decoration_for, embed_big_media, emoji_url, find_links, fit_media, fit_size, fmt_time,
-    is_reply, local_dt, member_avatar_url, member_role_color, name_color, resized,
+    author_name, decoration_for, embed_big_media, emoji_url, find_links, fit_media, fit_size,
+    fmt_time, is_reply, local_dt, member_avatar_url, member_role_color, name_color, resized,
     resolve_mentions, rgb, split_emoji, user_avatar_url, Seg, StickerState,
 };
 use crate::color::Color32;
@@ -1009,6 +1009,14 @@ impl Root {
                         .child(body),
                 )
             });
+            if !m.message_snapshots.is_empty() {
+                row = row.child(
+                    div()
+                        .pl(z(text_x))
+                        .pr(z(16.0))
+                        .child(self.forwarded_snapshots(m, cx)),
+                );
+            }
             if !m.attachments.is_empty()
                 || !m.sticker_items.is_empty()
                 || m.embeds.iter().any(|e| e.visible())
@@ -1127,6 +1135,7 @@ impl Root {
             if !m.content.is_empty() && !self.app.bd_hide_content(m) {
                 content = content.child(self.inline_content(m, cx));
             }
+            content = content.child(self.forwarded_snapshots(m, cx));
             content = content.children(self.peek_cards(m, cx));
             content = content.child(self.media_or_collapsed(m, cx));
             if let Some(r) = self.reactions_row(m, cx) {
@@ -2325,6 +2334,34 @@ impl Root {
                     .into_any_element()
             })
             .collect()
+    }
+
+    fn forwarded_snapshots(&mut self, m: &Message, cx: &mut Context<Self>) -> Div {
+        let mut col = div().flex().flex_col();
+        for (i, snapshot) in m.message_snapshots.iter().enumerate() {
+            let mut forwarded = m.clone();
+            forwarded.id = format!("{}-forward-{i}", m.id);
+            forwarded.content = snapshot.message.content.clone();
+            forwarded.attachments = snapshot.message.attachments.clone();
+            forwarded.embeds = snapshot.message.embeds.clone();
+            forwarded.sticker_items = snapshot.message.sticker_items.clone();
+            forwarded.mentions = snapshot.message.mentions.clone();
+            forwarded.poll = None;
+            let mut card = div()
+                .mt(z(4.0))
+                .pl(z(12.0))
+                .border_l_4()
+                .border_color(REPLY_LINE())
+                .flex()
+                .flex_col()
+                .gap(z(4.0))
+                .child(text(tr!("転送済み", "Forwarded", "已转发"), 12.0, MUTED()));
+            if !forwarded.content.is_empty() {
+                card = card.child(self.inline_content(&forwarded, cx));
+            }
+            col = col.child(card.child(self.message_media(&forwarded, cx)));
+        }
+        col
     }
 
     /// CollapseEmbeds: 埋め込み・添付を畳めるようにする

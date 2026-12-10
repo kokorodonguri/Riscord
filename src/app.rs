@@ -3176,6 +3176,7 @@ impl App {
                         changes.push(MessageChange::Create(Box::new(m.clone())));
                     }
                     let mine = self.me.as_ref().is_some_and(|u| u.id == m.author.id);
+                    self.typing_stopped(&m.channel_id, &m.author.id);
                     if mine {
                         // 自分が（別の端末からでも）書いたチャンネルは、そこまで読んだことになる
                         self.read_state.unread.remove(&m.channel_id);

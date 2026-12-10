@@ -217,6 +217,25 @@ impl App {
             .hook("on_typing", &[channel.into(), user.into(), name.into()]);
     }
 
+    /// いまそのチャンネルで入力中の人の表示名（10 秒以内に届いたものだけ、届いた順）
+    pub fn typing_names(&self, channel: &str) -> Vec<String> {
+        let now = std::time::Instant::now();
+        self.typing
+            .get(channel)
+            .into_iter()
+            .flatten()
+            .filter(|(_, _, t)| now.duration_since(*t).as_secs() < 10)
+            .map(|(_, name, _)| name.clone())
+            .collect()
+    }
+
+    /// その人がメッセージを送ったら「入力中」から外す
+    pub fn typing_stopped(&mut self, channel: &str, user: &str) {
+        if let Some(list) = self.typing.get_mut(channel) {
+            list.retain(|(u, _, _)| u != user);
+        }
+    }
+
     /// ユーザーの表示名（知っていれば）
     pub fn user_name(&self, user_id: &str) -> Option<String> {
         if let Some(f) = self
@@ -737,6 +756,38 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_names_drop_old_and_sent() {
+        let mut app = App::default();
+        let now = std::time::Instant::now();
+        let old = now - std::time::Duration::from_secs(11);
+        app.typing.insert(
+            "c".into(),
+            vec![
+                ("1".into(), "Old".into(), old),
+                ("2".into(), "Alice".into(), now),
+                ("3".into(), "Bob".into(), now),
+            ],
+        );
+        assert_eq!(app.typing_names("c"), ["Alice", "Bob"]);
+        app.typing_stopped("c", "2");
+        assert_eq!(app.typing_names("c"), ["Bob"]);
+        assert!(app.typing_names("other").is_empty());
+    }
+
+    #[test]
+    fn typing_start_skips_me() {
+        let mut app = App::default();
+        app.me =
+            Some(serde_json::from_value(serde_json::json!({"id": "9", "username": "me"})).unwrap());
+        app.on_typing_start(&serde_json::json!({"channel_id": "c", "user_id": "9"}));
+        app.on_typing_start(&serde_json::json!({
+            "channel_id": "c", "user_id": "7",
+            "member": {"nick": "Nick", "user": {"id": "7", "username": "seven"}}
+        }));
+        assert_eq!(app.typing_names("c"), ["Nick"]);
+    }
 
     #[test]
     fn split_respects_limit_and_lines() {

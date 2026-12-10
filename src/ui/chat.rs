@@ -2331,7 +2331,62 @@ impl Root {
                 if left < 0 { RED() } else { MUTED() },
             )));
         }
-        col.child(boxed)
+        // 入力欄の下に「〇〇が入力中…」。出たり消えたりで欄が跳ねないよう、行の高さは常に取っておく
+        let names = self
+            .app
+            .sel_channel
+            .as_deref()
+            .map(|c| self.app.typing_names(c))
+            .unwrap_or_default();
+        let mut typing = div()
+            .h(z(20.0))
+            .px(z(4.0))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(z(12.0))
+            .text_color(MUTED());
+        for (s, bold) in typing_parts(&names) {
+            let part = div().flex_none().child(s);
+            typing = typing.child(if bold {
+                part.font_weight(FontWeight::BOLD).text_color(TEXT())
+            } else {
+                part
+            });
+        }
+        col.pb(z(2.0)).child(boxed).child(typing)
+    }
+}
+
+/// 「A と B が入力中…」を、太字にする名前とそれ以外に分けて返す（4 人以上は「何人かが入力中…」）
+fn typing_parts(names: &[String]) -> Vec<(String, bool)> {
+    let one = || tr!(" が入力中…", " is typing…", " 正在输入…").to_owned();
+    let many = || tr!(" が入力中…", " are typing…", " 正在输入…").to_owned();
+    let and = || tr!(" と ", " and ", " 和 ").to_owned();
+    let comma = || tr!("、", ", ", "、").to_owned();
+    let n = |i: usize| (names[i].clone(), true);
+    match names.len() {
+        0 => vec![],
+        1 => vec![n(0), (one(), false)],
+        2 => vec![n(0), (and(), false), n(1), (many(), false)],
+        3 => vec![
+            n(0),
+            (comma(), false),
+            n(1),
+            (and(), false),
+            n(2),
+            (many(), false),
+        ],
+        _ => vec![(
+            tr!(
+                "何人かが入力中…",
+                "Several people are typing…",
+                "多人正在输入…"
+            )
+            .to_owned(),
+            false,
+        )],
     }
 }
 

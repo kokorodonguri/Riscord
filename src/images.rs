@@ -7,7 +7,7 @@ use image::{
     codecs::gif::GifDecoder, codecs::webp::WebPDecoder, AnimationDecoder as _, Delay, Frame,
     ImageDecoder as _, RgbaImage,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -52,9 +52,101 @@ fn is_current_request(entry: Option<&Entry>, request: &Arc<()>) -> bool {
     matches!(entry, Some(Entry::Pending(current, _)) if Arc::ptr_eq(current, request))
 }
 
+fn image_bytes(image: &RenderImage) -> usize {
+    (0..image.frame_count())
+        .filter_map(|i| image.as_bytes(i))
+        .map(<[u8]>::len)
+        .sum()
+}
+
+/// 画像の控え。最後に使った順は「使った番号」で持つ（毎フレームの get で並びを作り直さない）。
+/// 読み込み済みの画像の合計バイト数も数えておき、読み込みのたびに全件を数え直さない
+#[derive(Default)]
+struct Cache {
+    map: HashMap<String, Slot>,
+    tick: u64,
+    bytes: usize,
+}
+
+struct Slot {
+    entry: Entry,
+    used: u64,
+}
+
+impl Cache {
+    fn get(&self, key: &str) -> Option<&Entry> {
+        self.map.get(key).map(|s| &s.entry)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    /// 使った印を付ける（無ければ何もしない）
+    fn touch(&mut self, key: &str) {
+        self.tick += 1;
+        if let Some(s) = self.map.get_mut(key) {
+            s.used = self.tick;
+        }
+    }
+
+    /// 入れる（同じ鍵の古いものは捨てる）。使った印も新しくする
+    fn insert(&mut self, key: String, entry: Entry) -> Option<Arc<RenderImage>> {
+        self.tick += 1;
+        if let Entry::Ready(i) = &entry {
+            self.bytes += image_bytes(i);
+        }
+        let old = self.map.insert(
+            key,
+            Slot {
+                entry,
+                used: self.tick,
+            },
+        );
+        old.and_then(|s| self.released(s.entry))
+    }
+
+    /// 捨てる。読み込み済みの画像なら返す（GPU のテクスチャを解放してもらう）
+    fn remove(&mut self, key: &str) -> Option<Arc<RenderImage>> {
+        let s = self.map.remove(key)?;
+        self.released(s.entry)
+    }
+
+    fn released(&mut self, entry: Entry) -> Option<Arc<RenderImage>> {
+        match entry {
+            Entry::Ready(i) => {
+                self.bytes = self.bytes.saturating_sub(image_bytes(&i));
+                Some(i)
+            }
+            _ => None,
+        }
+    }
+
+    /// 件数・バイト数が上限に収まるまで、keep 以外を古い順に捨てる。
+    /// 上限を超えるのは新しく入れたときだけなので、そのときだけ一番古いものを探す
+    fn evict(&mut self, keep: &str, dropped: &mut Vec<Arc<RenderImage>>) {
+        while self.map.len() > MAX_CACHE_ENTRIES
+            || (self.bytes > MAX_CACHE_BYTES && self.map.len() > 1)
+        {
+            let Some(oldest) = self
+                .map
+                .iter()
+                .filter(|(k, _)| k.as_str() != keep)
+                .min_by_key(|(_, s)| s.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(i) = self.remove(&oldest) {
+                dropped.push(i);
+            }
+        }
+    }
+}
+
 struct Store {
-    cache: Mutex<HashMap<String, Entry>>,
-    order: Mutex<VecDeque<String>>,
+    cache: Mutex<Cache>,
     /// 捨てた画像。描画側で GPU のテクスチャも解放する
     dropped: Mutex<Vec<Arc<RenderImage>>>,
     waker: Mutex<Waker>,
@@ -68,8 +160,7 @@ struct Store {
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| Store {
-        cache: Mutex::new(HashMap::new()),
-        order: Mutex::new(VecDeque::new()),
+        cache: Mutex::new(Cache::default()),
         dropped: Mutex::new(Vec::new()),
         waker: Mutex::new(Waker::default()),
         // 待ち時間がほとんどなので少数のスレッドで足りる
@@ -120,24 +211,17 @@ fn preview_key(uri: &str) -> String {
 
 fn get_variant(uri: &str, preview: bool, priority: bool) -> Img {
     let s = store();
-    let key = if preview {
-        preview_key(uri)
+    let preview_key_buf;
+    let key: &str = if preview {
+        preview_key_buf = preview_key(uri);
+        &preview_key_buf
     } else {
-        uri.to_string()
+        uri
     };
     let mut cache = s.cache.lock().unwrap();
-    let mut order = s.order.lock().unwrap();
-    order.retain(|k| k != &key);
-    order.push_back(key.clone());
-    while order.len() > MAX_CACHE_ENTRIES {
-        if let Some(old) = order.pop_front() {
-            if let Some(Entry::Ready(image)) = cache.remove(&old) {
-                s.dropped.lock().unwrap().push(image);
-            }
-        }
-    }
-    drop(order);
-    match cache.get(&key) {
+    // 読み込み済み・読み込み中なら印を付けて返すだけ（文字列の確保も並べ替えもしない）
+    cache.touch(key);
+    match cache.get(key) {
         Some(Entry::Ready(i)) => return Img::Ready(i.clone()),
         Some(Entry::Pending(_, was_priority)) if !priority || *was_priority => return Img::Pending,
         Some(Entry::Pending(_, _)) => {}
@@ -145,9 +229,15 @@ fn get_variant(uri: &str, preview: bool, priority: bool) -> Img {
         Some(Entry::Failed(_)) => {}
         None => {}
     }
+    let key = key.to_string();
     let request = Arc::new(());
-    cache.insert(key.clone(), Entry::Pending(request.clone(), priority));
+    let mut dropped = Vec::new();
+    dropped.extend(cache.insert(key.clone(), Entry::Pending(request.clone(), priority)));
+    cache.evict(&key, &mut dropped);
     drop(cache);
+    if !dropped.is_empty() {
+        s.dropped.lock().unwrap().append(&mut dropped);
+    }
     let uri = uri.to_string();
     s.rt.spawn(async move {
         let s = store();
@@ -205,36 +295,14 @@ fn get_variant(uri: &str, preview: bool, priority: bool) -> Img {
         }
         match result {
             Ok(frames) => {
-                cache.insert(
+                let mut dropped = Vec::new();
+                dropped.extend(cache.insert(
                     key.clone(),
                     Entry::Ready(Arc::new(RenderImage::new(frames))),
-                );
-                let mut order = s.order.lock().unwrap();
-                let mut total: usize = cache
-                    .values()
-                    .map(|entry| match entry {
-                        Entry::Ready(image) => (0..image.frame_count())
-                            .filter_map(|i| image.as_bytes(i))
-                            .map(|bytes| bytes.len())
-                            .sum(),
-                        _ => 0,
-                    })
-                    .sum();
-                while total > MAX_CACHE_BYTES && order.len() > 1 {
-                    let Some(old) = order.pop_front() else { break };
-                    if old == key {
-                        order.push_back(old);
-                        continue;
-                    }
-                    if let Some(Entry::Ready(image)) = cache.remove(&old) {
-                        total = total.saturating_sub(
-                            (0..image.frame_count())
-                                .filter_map(|i| image.as_bytes(i))
-                                .map(|bytes| bytes.len())
-                                .sum(),
-                        );
-                        s.dropped.lock().unwrap().push(image);
-                    }
+                ));
+                cache.evict(&key, &mut dropped);
+                if !dropped.is_empty() {
+                    s.dropped.lock().unwrap().append(&mut dropped);
                 }
             }
             Err(e) => {
@@ -263,9 +331,8 @@ pub fn peek(uri: &str) -> Img {
 /// キャッシュから捨てる（次に get したら読み直す）
 pub fn forget(uri: &str) {
     let s = store();
-    let mut cache = s.cache.lock().unwrap();
-    s.order.lock().unwrap().retain(|key| key != uri);
-    if let Some(Entry::Ready(i)) = cache.remove(uri) {
+    let removed = s.cache.lock().unwrap().remove(uri);
+    if let Some(i) = removed {
         s.dropped.lock().unwrap().push(i);
     }
 }
@@ -756,6 +823,46 @@ mod tests {
         assert_eq!(frames.len(), 1);
         let (w, h) = frames[0].buffer().dimensions();
         assert!(w * h <= MAX_FRAME_PIXELS);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn evicts_least_recently_used_and_keeps_byte_total() {
+        let mut c = Cache::default();
+        let mut dropped = Vec::new();
+        for i in 0..MAX_CACHE_ENTRIES {
+            c.insert(format!("k{i}"), Entry::Pending(Arc::new(()), false));
+        }
+        // 一番古い k0 を使い直すと、次に捨てられるのは k1
+        c.touch("k0");
+        c.insert("new".into(), Entry::Pending(Arc::new(()), false));
+        c.evict("new", &mut dropped);
+        assert_eq!(c.map.len(), MAX_CACHE_ENTRIES);
+        assert!(c.contains_key("k0"));
+        assert!(!c.contains_key("k1"));
+        assert!(c.contains_key("new"));
+
+        // 読み込み済みの画像はバイト数に入り、置き換え・削除で引かれる
+        let img = render_image(RgbaImage::new(4, 4));
+        let size = image_bytes(&img);
+        assert!(size > 0);
+        assert!(c.insert("k0".into(), Entry::Ready(img.clone())).is_none());
+        assert_eq!(c.bytes, size);
+        assert!(c
+            .insert("k0".into(), Entry::Failed(Instant::now()))
+            .is_some());
+        assert_eq!(c.bytes, 0);
+        c.insert("k2".into(), Entry::Ready(img));
+        assert!(c.remove("k2").is_some());
+        assert_eq!(c.bytes, 0);
+        assert!(
+            dropped.is_empty(),
+            "読み込み中のものは GPU に何も持っていない"
+        );
     }
 }
 

@@ -59,13 +59,18 @@ impl App {
             .count()
     }
 
-    /// BetterGuildTooltip・ServerDetails: サーバーのアイコンに重ねたときの説明。None なら名前だけ
+    /// bd_guild_tip が名前以外も出すか（メンバーを数えずに分かる）
+    pub fn bd_guild_tip_on(&self) -> bool {
+        self.plugins.on("better-guild-tooltip") || self.plugins.on("server-details")
+    }
+
+    /// BetterGuildTooltip・ServerDetails: サーバーのアイコンに重ねたときの説明。None なら名前だけ。
+    /// メンバーを数えるので、重ねたときだけ呼ぶ
     pub fn bd_guild_tip(&self, g: &Guild) -> Option<String> {
-        let details = self.plugins.on("server-details");
-        let counts = self.plugins.on("better-guild-tooltip") || details;
-        if !counts {
+        if !self.bd_guild_tip_on() {
             return None;
         }
+        let details = self.plugins.on("server-details");
         let info = self.guild_info.get(&g.id);
         let mut lines = vec![self.guild_label(&g.id, &g.name)];
         let online = self.online_member_count(&g.id);

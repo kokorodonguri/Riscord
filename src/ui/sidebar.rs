@@ -40,6 +40,9 @@ impl Render for FolderDrag {
 }
 
 /// 行の枠（選択中・マウスを乗せたときの背景、未読の白い印）。文字色は group "row" のホバーで変える
+/// ツールチップを作る関数（重ねたときに呼ばれる）
+type TipFn = Box<dyn Fn(&mut Window, &mut gpui::App) -> AnyView>;
+
 fn row_frame(
     id: impl Into<ElementId>,
     height: f32,
@@ -291,7 +294,8 @@ impl Root {
         Self::rail_item_tip(id, selected, unread, mentions, name, url, round, None)
     }
 
-    /// rail_item の説明（ツールチップ）を変えられる版（BetterGuildTooltip・ServerDetails）
+    /// rail_item の説明（ツールチップ）を変えられる版（BetterGuildTooltip・ServerDetails）。
+    /// 説明は重ねたときに作る（レールは毎フレーム組み直すので、全サーバーぶんを先に作らない）
     #[allow(clippy::too_many_arguments)]
     fn rail_item_tip(
         id: impl Into<ElementId>,
@@ -301,7 +305,7 @@ impl Root {
         name: &str,
         url: Option<&str>,
         round: bool,
-        tip_override: Option<String>,
+        tip_override: Option<TipFn>,
     ) -> Stateful<Div> {
         let bg = if selected { BLURPLE() } else { HOVER() };
         // テーマで変えられるのは形（radius）と枠。地は選択・ホバーで変わるのでそのまま
@@ -338,12 +342,12 @@ impl Root {
             .rounded_r(z(4.0))
             .bg(WHITE())
             .when(!selected, |d| d.group_hover("rail", |s| s.h(z(20.0))));
-        let tip_text = if let Some(t) = tip_override {
-            t
-        } else if name.is_empty() {
-            tr!("ダイレクトメッセージ", "Direct Messages", "私信").to_string()
-        } else {
-            name.to_string()
+        let tooltip: TipFn = match tip_override {
+            Some(f) => f,
+            None if name.is_empty() => {
+                Box::new(tip(tr!("ダイレクトメッセージ", "Direct Messages", "私信")))
+            }
+            None => Box::new(tip(name.to_string())),
         };
         if WIDE_RAIL.load(std::sync::atomic::Ordering::Relaxed) {
             // DisplayServersAsChannels: アイコンと名前を横に並べる
@@ -368,7 +372,7 @@ impl Root {
                 .when(selected, |d| d.bg(SELECTED()))
                 .hover(|s| s.bg(HOVER()))
                 .cursor_pointer()
-                .tooltip(tip(tip_text))
+                .tooltip(tooltip)
                 .child(pill)
                 .child(
                     div()
@@ -398,7 +402,7 @@ impl Root {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .tooltip(tip(tip_text))
+            .tooltip(tooltip)
             .child(pill)
             .child(face)
             .when(mentions > 0, |d| d.child(mention_badge(mentions)))
@@ -724,7 +728,21 @@ impl Root {
                     &a.guild_label(&g.id, &g.name),
                     url.as_deref(),
                     false,
-                    a.bd_guild_tip(g),
+                    a.bd_guild_tip_on().then(|| {
+                        let (root, gid) = (self.this.clone(), g.id.clone());
+                        let label = a.guild_label(&g.id, &g.name);
+                        Box::new(move |window: &mut Window, cx: &mut gpui::App| {
+                            let text = root
+                                .upgrade()
+                                .and_then(|r| {
+                                    let a = &r.read(cx).app;
+                                    let g = a.guilds.iter().find(|g| g.id == gid)?;
+                                    a.bd_guild_tip(g)
+                                })
+                                .unwrap_or_else(|| label.clone());
+                            tip(text)(window, cx)
+                        }) as TipFn
+                    }),
                 )
                 .when(in_voice.contains(g.id.as_str()), |d| d.child(voice_badge()))
                 // ドラッグして別のサーバーの上で離すと、そこへ動かす（並びは settings.json に残す）
@@ -950,6 +968,8 @@ impl Root {
                     });
                 }
                 if !shown.is_empty() {
+                    // 行ごとに固定の一覧を読み直さないよう、ここで一度だけ集合にする
+                    let pinned: std::collections::HashSet<String> = pinned.into_iter().collect();
                     // DM は数百件になるので、見えている行だけ作る（行の高さは全部同じ）
                     list = list.child(
                         uniform_list(
@@ -964,8 +984,7 @@ impl Root {
                                         .map(|c| {
                                             let sel = a.sel_channel.as_deref() == Some(&c.id);
                                             let pin_on = a.plugins.on("pin-dms");
-                                            let is_pinned =
-                                                pin_on && a.pinned_dms().contains(&c.id);
+                                            let is_pinned = pin_on && pinned.contains(&c.id);
                                             let pres = c
                                                 .recipients
                                                 .first()

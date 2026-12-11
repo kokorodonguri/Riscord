@@ -268,6 +268,10 @@ impl App {
 
     /// 少数のプレゼンスの変化をプラグインへ（on_presence(user_id, 前の状態, 今の状態, アクティビティ)）
     pub fn plugin_presence_changes(&mut self, list: &[(String, crate::model::Presence)]) {
+        // 名前探しは全サーバーのメンバーをなめるので、受け取るプラグインが無ければ何もしない
+        if !self.plugins.has_hook("on_presence") {
+            return;
+        }
         for (id, p) in list {
             let old = self
                 .presences

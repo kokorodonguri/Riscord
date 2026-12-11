@@ -1095,6 +1095,19 @@ impl Plugins {
         std::mem::take(&mut self.stopped)
     }
     /// 任意のフック（on_typing / on_presence / on_voice など）を、動いている全プラグインへ知らせる
+    /// 動いているプラグインのどれかが name の関数を持っているか（引数を用意する前に確かめる）
+    pub fn has_hook(&self, name: &str) -> bool {
+        self.entries.iter().any(|p| {
+            p.runtime.as_ref().is_some_and(|r| {
+                r.lua
+                    .globals()
+                    .get::<Table>("__plugin")
+                    .and_then(|t| t.raw_get::<Value>(name))
+                    .is_ok_and(|v| matches!(v, Value::Function(_)))
+            })
+        })
+    }
+
     pub fn hook(&mut self, name: &str, args: &[serde_json::Value]) {
         for p in &mut self.entries {
             let result = p.runtime.as_ref().map(|r| -> mlua::Result<Value> {

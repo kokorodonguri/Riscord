@@ -55,6 +55,12 @@ fn decode_frame(msg: &WsMsg, inflater: &mut Inflater) -> Result<Option<Value>> {
 #[cfg(test)]
 use crate::gateway::{decode_frame_as, GatewayFrame};
 
+/// RISCORD_DEBUG_TYPING を付けて起動したときだけ、入力中まわりの動きを標準エラーに出す
+pub fn debug_typing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RISCORD_DEBUG_TYPING").is_some())
+}
+
 fn identify_properties() -> Value {
     json!({ "os": "Linux", "browser": "Discord Client", "device": "" })
 }
@@ -1054,7 +1060,11 @@ async fn run(
             ranges,
         } = &cmd
         {
-            let _ = gw_tx.send(member_subscription(guild_id, channel_id, ranges));
+            let sub = member_subscription(guild_id, channel_id, ranges);
+            if debug_typing() {
+                eprintln!("[typing] send {sub}");
+            }
+            let _ = gw_tx.send(sub);
             continue;
         }
         let vmsg = match &cmd {
@@ -1872,6 +1882,12 @@ async fn gateway_once_at(
             "RESUMED" => {
                 *ready = true;
                 tx.send(Status("接続済み".into()));
+            }
+            "TYPING_START" if debug_typing() => {
+                eprintln!(
+                    "[typing] gateway TYPING_START {}",
+                    frame.d.as_deref().map_or("", |d| d.get())
+                );
             }
             _ => {}
         }

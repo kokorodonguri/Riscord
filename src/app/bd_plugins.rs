@@ -195,10 +195,17 @@ impl App {
 impl App {
     /// TYPING_START: 入力中の人を覚えて（10 秒で消える）、プラグインに知らせる
     pub fn on_typing_start(&mut self, d: &serde_json::Value) {
+        let debug = net::debug_typing();
         let (Some(channel), Some(user)) = (d["channel_id"].as_str(), d["user_id"].as_str()) else {
+            if debug {
+                eprintln!("[typing] app: no channel_id/user_id");
+            }
             return;
         };
         if self.me.as_ref().is_some_and(|me| me.id == user) {
+            if debug {
+                eprintln!("[typing] app: skipped (me) channel={channel}");
+            }
             return;
         }
         let name = d["member"]["nick"]
@@ -212,6 +219,12 @@ impl App {
         let list = self.typing.entry(channel.to_owned()).or_default();
         list.retain(|(u, _, t)| u != user && now.duration_since(*t).as_secs() < 10);
         list.push((user.to_owned(), name.clone(), now));
+        if debug {
+            eprintln!(
+                "[typing] app: stored {name} in channel={channel} (selected={:?})",
+                self.sel_channel
+            );
+        }
         self.repaint_after(std::time::Duration::from_secs(10));
         self.plugins
             .hook("on_typing", &[channel.into(), user.into(), name.into()]);

@@ -69,10 +69,24 @@ impl Root {
             });
         let this = self.this.clone();
         // MemberCounter・MemberCount: 一覧の上に人数。DateViewer: 下に今日の日付と時刻
+        let want_counter =
+            self.app.plugins.on("member-counter") || self.app.plugins.on("member-count");
+        // オンラインの人数は作り置きと同じ版のあいだ変わらないので、毎フレーム全員を数えない
+        let online = if want_counter {
+            match self.app.member_cache.online {
+                Some(n) => n,
+                None => {
+                    let n = self.app.online_member_count(&gid);
+                    self.app.member_cache.online = Some(n);
+                    n
+                }
+            }
+        } else {
+            0
+        };
         let a = &self.app;
-        let counter = (a.plugins.on("member-counter") || a.plugins.on("member-count")).then(|| {
+        let counter = want_counter.then(|| {
             let total = a.guild_info.get(&gid).and_then(|i| i.member_count);
-            let online = a.online_member_count(&gid);
             let mut parts = Vec::new();
             if let Some(t) = total {
                 parts.push(tr!("メンバー {t}", "Members {t}", "成员 {t}",));

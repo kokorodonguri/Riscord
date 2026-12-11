@@ -343,6 +343,35 @@ impl Rich {
 
     /// 押せるリンク付きの文字の要素
     pub fn element(self, id: impl Into<ElementId>) -> AnyElement {
+        self.freeze().element_with(id, None)
+    }
+
+    /// 組み立て終えた形にする（文字は共有になり、控えから何度出しても複製しない）
+    pub fn freeze(self) -> FrozenRich {
+        FrozenRich {
+            text: self.text.into(),
+            styles: self.styles.into(),
+            links: self.links.into(),
+            mono: self.mono.into(),
+            spoilers: self.spoilers.into(),
+        }
+    }
+}
+
+/// 組み立て終えた Rich。中身はすべて共有なので clone は参照を数えるだけ
+/// （毎フレーム描く行・プレビューは、控えたこれを複製して要素にする）
+#[derive(Clone, Default)]
+pub struct FrozenRich {
+    pub text: SharedString,
+    styles: Rc<[(Range<usize>, HighlightStyle)]>,
+    links: Rc<[(Range<usize>, String)]>,
+    mono: Rc<[Range<usize>]>,
+    spoilers: Rc<[Range<usize>]>,
+}
+
+impl FrozenRich {
+    /// 押せるリンク付きの文字の要素
+    pub fn element(self, id: impl Into<ElementId>) -> AnyElement {
         self.element_with(id, None)
     }
 
@@ -360,49 +389,54 @@ impl Rich {
         {
             return gpui::base::SelectableText::new(id, self.text).into_any_element();
         }
-        let mut styled = StyledText::new(self.text).with_highlights(self.styles);
+        let mut styled = StyledText::new(self.text).with_highlights(self.styles.iter().cloned());
         if !self.mono.is_empty() {
             let family = mono_family();
             styled = styled
-                .with_font_family_overrides(self.mono.into_iter().map(|r| (r, family.clone())));
+                .with_font_family_overrides(self.mono.iter().map(|r| (r.clone(), family.clone())));
         }
-        let spoilers = if on_spoiler.is_some() {
-            self.spoilers
+        let spoilers: &[Range<usize>] = if on_spoiler.is_some() {
+            &self.spoilers
         } else {
-            Vec::new()
+            &[]
         };
         if self.links.is_empty() && spoilers.is_empty() {
             return styled.into_any_element();
         }
-        let (ranges, urls): (Vec<_>, Vec<_>) = self.links.into_iter().unzip();
-        let urls2 = urls.clone();
-        let ranges2 = ranges.clone();
-        let clickable = ranges.iter().cloned().chain(spoilers).collect();
+        let clickable = self
+            .links
+            .iter()
+            .map(|(r, _)| r.clone())
+            .chain(spoilers.iter().cloned())
+            .collect();
+        let (urls, urls2) = (self.links.clone(), self.links);
         let pending = pending_for_pane(current_pane());
         InteractiveText::new(id, styled)
-            .on_click(clickable, move |i, window, cx| match urls.get(i) {
-                Some(url) if url.starts_with(MENTION_LINK) => {
-                    if let Some(queue) = &pending {
-                        queue
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push_back(url[MENTION_LINK.len()..].to_string());
+            .on_click(clickable, move |i, window, cx| {
+                match urls.get(i).map(|(_, u)| u) {
+                    Some(url) if url.starts_with(MENTION_LINK) => {
+                        if let Some(queue) = &pending {
+                            queue
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push_back(url[MENTION_LINK.len()..].to_string());
+                        }
+                        window.refresh();
                     }
-                    window.refresh();
-                }
-                Some(url) => crate::app::open_link(cx, url),
-                None => {
-                    if let Some(f) = &on_spoiler {
-                        f(window, cx)
+                    Some(url) => crate::app::open_link(cx, url),
+                    None => {
+                        if let Some(f) = &on_spoiler {
+                            f(window, cx)
+                        }
                     }
                 }
             })
             .tooltip(move |ix, window, cx| {
-                let i = ranges2.iter().position(|r| r.contains(&ix))?;
-                let label = if urls2[i].starts_with(MENTION_LINK) {
+                let (_, url) = urls2.iter().find(|(r, _)| r.contains(&ix))?;
+                let label = if url.starts_with(MENTION_LINK) {
                     tr!("プロフィールを開く", "Open profile", "打开个人资料").to_string()
                 } else {
-                    urls2[i].clone()
+                    url.clone()
                 };
                 Some(gpui::component::tooltip::Tooltip::new(label).build(window, cx))
             })
@@ -484,12 +518,12 @@ pub fn tag_elements(tags: &[crate::app::bd_display::Tag], key: &str) -> Vec<AnyE
 
 /// 記法を解いた結果の控え（返信のプレビュー・埋め込みの本文・入力欄のプレビューは毎フレーム描くので、
 /// 同じ文字なら解析し直さない）。キーは種類・文字・スポイラーを開いたか・使う色
-fn cached_rich(kind: u8, s: &str, revealed: bool, build: impl FnOnce() -> Rich) -> Rich {
+fn cached_rich(kind: u8, s: &str, revealed: bool, build: impl FnOnce() -> Rich) -> FrozenRich {
     use std::hash::{Hash, Hasher};
     /// 控えの上限（超えたら全部捨てて作り直す）
     const MAX: usize = 512;
     thread_local! {
-        static CACHE: std::cell::RefCell<HashMap<u64, Rich>> = Default::default();
+        static CACHE: std::cell::RefCell<HashMap<u64, FrozenRich>> = Default::default();
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (kind, s, revealed, WHITE(), WIDGET(), LINK()).hash(&mut h);
@@ -497,7 +531,7 @@ fn cached_rich(kind: u8, s: &str, revealed: bool, build: impl FnOnce() -> Rich) 
     if let Some(r) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return r;
     }
-    let r = build();
+    let r = build().freeze();
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= MAX {
@@ -509,7 +543,7 @@ fn cached_rich(kind: u8, s: &str, revealed: bool, build: impl FnOnce() -> Rich) 
 }
 
 /// preview_rich の控えつき版
-pub fn preview_rich_cached(content: &str, revealed: bool) -> Rich {
+pub fn preview_rich_cached(content: &str, revealed: bool) -> FrozenRich {
     cached_rich(0, content, revealed, || preview_rich(content, revealed))
 }
 
@@ -548,6 +582,116 @@ pub fn preview_rich(content: &str, revealed: bool) -> Rich {
 
 /// 埋め込みの本文。URL・[文字](URL) の伏せリンクと、文中の記法（太字・`コード` など）を解釈する。
 /// スポイラーは revealed になるまで塗りつぶし、押すと on_spoiler を呼ぶ
+/// 本文の1つの文の塊を、文字と絵文字に分けて組み立てたもの（BodyCache に控える）
+pub enum TextPiece {
+    Text(FrozenRich),
+    Emoji {
+        name: String,
+        id: String,
+        animated: bool,
+    },
+}
+
+/// 記法を解いた文を、メンション・リンク・スポイラー・色コードを入れて組み立て、絵文字で切る。
+/// 絵文字が無ければ Text 1つだけを返し、edited ならその末尾に (編集済) を入れる
+fn build_text_pieces(
+    spans: &[md::Span],
+    mentions: &[(String, String)],
+    edited: bool,
+    revealed: bool,
+    clickable_mentions: bool,
+    color_codes: bool,
+) -> Vec<TextPiece> {
+    // 飾りは絵文字をまたいで続くので、記法を解いてから絵文字で切る
+    let mut pieces = Vec::new();
+    let mut cur = Rich::default();
+    for span in spans {
+        if span.style.code {
+            cur.span(span, revealed);
+            continue;
+        }
+        for seg in split_emoji(&span.text) {
+            match seg {
+                Seg::Text(t) => {
+                    let mut rest = t;
+                    while !rest.is_empty() && !(span.style.spoiler && !revealed) {
+                        let found = mentions
+                            .iter()
+                            .filter_map(|(name, uid)| {
+                                rest.find(name.as_str()).map(|pos| (pos, name, uid))
+                            })
+                            .min_by_key(|(pos, name, _)| (*pos, std::cmp::Reverse(name.len())));
+                        let Some((pos, name, uid)) = found else { break };
+                        cur.span(
+                            &md::Span {
+                                text: rest[..pos].to_string(),
+                                style: span.style,
+                            },
+                            revealed,
+                        );
+                        let start = cur.text.len();
+                        cur.push(
+                            name,
+                            Some(HighlightStyle {
+                                color: Some(rgb(0x9baafa).into()),
+                                background_color: Some(rgb(0x30375b).into()),
+                                ..highlight(span.style).unwrap_or_default()
+                            }),
+                        );
+                        if clickable_mentions {
+                            cur.links
+                                .push((start..cur.text.len(), format!("{MENTION_LINK}{uid}")));
+                        }
+                        rest = &rest[pos + name.len()..];
+                    }
+                    cur.span(
+                        &md::Span {
+                            text: rest.to_string(),
+                            style: span.style,
+                        },
+                        revealed,
+                    );
+                }
+                // 伏せたままのスポイラーの中の絵文字は、画像を出さず塗りつぶした :名前: にする
+                Seg::Emoji { name, .. } if span.style.spoiler && !revealed => {
+                    cur.span(
+                        &md::Span {
+                            text: format!(":{name}:"),
+                            style: span.style,
+                        },
+                        revealed,
+                    );
+                }
+                Seg::Emoji { name, id, animated } => {
+                    if color_codes {
+                        cur.color_codes();
+                    }
+                    pieces.push(TextPiece::Text(std::mem::take(&mut cur).freeze()));
+                    pieces.push(TextPiece::Emoji {
+                        name: name.to_string(),
+                        id: id.to_string(),
+                        animated,
+                    });
+                }
+            }
+        }
+    }
+    if color_codes {
+        cur.color_codes();
+    }
+    if pieces.is_empty() && edited {
+        cur.push(
+            tr!(" (編集済)", " (edited)", " (已编辑)"),
+            Some(HighlightStyle {
+                color: Some(MUTED().into()),
+                ..Default::default()
+            }),
+        );
+    }
+    pieces.push(TextPiece::Text(cur.freeze()));
+    pieces
+}
+
 fn embed_text(
     id: impl Into<ElementId>,
     s: &str,
@@ -1728,7 +1872,7 @@ impl Root {
             .as_ref()
             .and_then(|member| member_role_color(member, roles))
             .unwrap_or(TEXT());
-        let mut rich = Rich::default();
+        let mut rich = FrozenRich::default();
         let body = if !r.content.is_empty() {
             let content = resolve_mentions(&r.content, r, &self.app.channels, roles);
             rich = preview_rich_cached(&content, self.revealed.contains(&r.id));
@@ -1824,6 +1968,7 @@ impl Root {
                     resolved: 0,
                     names_key: None,
                     blocks: Rc::from([]),
+                    texts: Vec::new(),
                 },
             );
         }
@@ -1864,6 +2009,7 @@ impl Root {
         c.resolved = resolved;
         c.names_key = stable.then_some(names_key);
         c.blocks = blocks.clone();
+        c.texts.clear();
         blocks
     }
 
@@ -1890,6 +2036,19 @@ impl Root {
             Vec::new()
         };
         let mut code_ix = 0;
+        // 本文で実際にメンションしている人の表示名（文の塊ごとではなく、メッセージにつき1回だけ作る）
+        let mentions: Vec<(String, String)> = if m.mentions.is_empty() {
+            Vec::new()
+        } else {
+            m.mentions
+                .iter()
+                .filter(|u| {
+                    m.content.contains(&format!("<@{}>", u.id))
+                        || m.content.contains(&format!("<@!{}>", u.id))
+                })
+                .map(|u| (format!("@{}", u.display()), u.id.clone()))
+                .collect()
+        };
         for (i, block) in blocks.iter().enumerate() {
             let item = match block {
                 md::Block::Code(code) if enhance => {
@@ -1972,15 +2131,9 @@ impl Root {
                 md::Block::Text { kind, spans } => {
                     let body = self.text_block(
                         &format!("t{}_{i}", m.id),
+                        (&m.id, i),
                         spans,
-                        &m.mentions
-                            .iter()
-                            .filter(|u| {
-                                m.content.contains(&format!("<@{}>", u.id))
-                                    || m.content.contains(&format!("<@!{}>", u.id))
-                            })
-                            .map(|u| (format!("@{}", u.display()), u.id.clone()))
-                            .collect::<Vec<_>>(),
+                        &mentions,
                         fs,
                         edited && i == last,
                         revealed,
@@ -2039,6 +2192,7 @@ impl Root {
     fn text_block(
         &mut self,
         key: &str,
+        slot: (&str, usize),
         spans: &[md::Span],
         mentions: &[(String, String)],
         fs: f32,
@@ -2046,110 +2200,69 @@ impl Root {
         revealed: bool,
         on_spoiler: SpoilerFn,
     ) -> Div {
-        enum Piece<'a> {
-            Text(Rich),
-            Emoji {
-                name: &'a str,
-                id: &'a str,
-                animated: bool,
-            },
-        }
         let clickable_mentions =
             self.app.plugins.on("clickable-mentions") || self.app.plugins.on("better-mentions");
         let color_codes = self.app.plugins.on("color-indicator");
         let emoji_preview = self.app.plugins.on("sticker-emoji-preview");
-        // 飾りは絵文字をまたいで続くので、記法を解いてから絵文字で切る
-        let mut pieces = Vec::new();
-        let mut cur = Rich::default();
-        for span in spans {
-            if span.style.code {
-                cur.span(span, revealed);
-                continue;
-            }
-            for seg in split_emoji(&span.text) {
-                match seg {
-                    Seg::Text(t) => {
-                        let mut rest = t;
-                        while !rest.is_empty() && !(span.style.spoiler && !revealed) {
-                            let found = mentions
-                                .iter()
-                                .filter_map(|(name, uid)| {
-                                    rest.find(name.as_str()).map(|pos| (pos, name, uid))
-                                })
-                                .min_by_key(|(pos, name, _)| (*pos, std::cmp::Reverse(name.len())));
-                            let Some((pos, name, uid)) = found else { break };
-                            cur.span(
-                                &md::Span {
-                                    text: rest[..pos].to_string(),
-                                    style: span.style,
-                                },
-                                revealed,
-                            );
-                            let start = cur.text.len();
-                            cur.push(
-                                name,
-                                Some(HighlightStyle {
-                                    color: Some(rgb(0x9baafa).into()),
-                                    background_color: Some(rgb(0x30375b).into()),
-                                    ..highlight(span.style).unwrap_or_default()
-                                }),
-                            );
-                            if clickable_mentions {
-                                cur.links
-                                    .push((start..cur.text.len(), format!("{MENTION_LINK}{uid}")));
-                            }
-                            rest = &rest[pos + name.len()..];
-                        }
-                        cur.span(
-                            &md::Span {
-                                text: rest.to_string(),
-                                style: span.style,
-                            },
-                            revealed,
-                        );
+        // 記法を解いた後の組み立て（メンション探し・リンク探し・絵文字での切り分け）は、
+        // 見た目に効くものが変わったときだけやり直す。毎フレームは控えを複製して要素にするだけ
+        let stamp = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (
+                revealed,
+                edited,
+                clickable_mentions,
+                color_codes,
+                mentions,
+                (WHITE(), WIDGET(), LINK(), MUTED()),
+            )
+                .hash(&mut h);
+            h.finish()
+        };
+        let (msg_id, block_ix) = slot;
+        let cached = self
+            .body_cache
+            .get(msg_id)
+            .and_then(|c| c.texts.get(block_ix))
+            .and_then(|t| t.as_ref())
+            .filter(|t| t.stamp == stamp)
+            .map(|t| t.pieces.clone());
+        let pieces = match cached {
+            Some(p) => p,
+            None => {
+                let p: Rc<[TextPiece]> = build_text_pieces(
+                    spans,
+                    mentions,
+                    edited,
+                    revealed,
+                    clickable_mentions,
+                    color_codes,
+                )
+                .into();
+                if let Some(c) = self.body_cache.get_mut(msg_id) {
+                    if c.texts.len() <= block_ix {
+                        c.texts.resize_with(block_ix + 1, || None);
                     }
-                    // 伏せたままのスポイラーの中の絵文字は、画像を出さず塗りつぶした :名前: にする
-                    Seg::Emoji { name, .. } if span.style.spoiler && !revealed => {
-                        cur.span(
-                            &md::Span {
-                                text: format!(":{name}:"),
-                                style: span.style,
-                            },
-                            revealed,
-                        );
-                    }
-                    Seg::Emoji { name, id, animated } => {
-                        if color_codes {
-                            cur.color_codes();
-                        }
-                        pieces.push(Piece::Text(std::mem::take(&mut cur)));
-                        pieces.push(Piece::Emoji { name, id, animated });
-                    }
+                    c.texts[block_ix] = Some(super::TextCache {
+                        stamp,
+                        pieces: p.clone(),
+                    });
                 }
+                p
             }
+        };
+        // 絵文字の無い文（ほとんど）は1つの文字要素
+        if let [TextPiece::Text(r)] = &*pieces {
+            return div().min_w_0().child(
+                r.clone()
+                    .element_with(SharedString::from(key.to_string()), Some(on_spoiler)),
+            );
         }
-        if color_codes {
-            cur.color_codes();
-        }
-        if pieces.is_empty() {
-            if edited {
-                cur.push(
-                    tr!(" (編集済)", " (edited)", " (已编辑)"),
-                    Some(HighlightStyle {
-                        color: Some(MUTED().into()),
-                        ..Default::default()
-                    }),
-                );
-            }
-            return div()
-                .min_w_0()
-                .child(cur.element_with(SharedString::from(key.to_string()), Some(on_spoiler)));
-        }
-        pieces.push(Piece::Text(cur));
         // 絵文字だけのメッセージは大きく表示
         let only_emoji = pieces.iter().all(|p| match p {
-            Piece::Text(r) => r.text.trim().is_empty(),
-            Piece::Emoji { .. } => true,
+            TextPiece::Text(r) => r.text.trim().is_empty(),
+            TextPiece::Emoji { .. } => true,
         });
         let size = if only_emoji { 48.0 } else { (fs * 1.4).round() };
         let mut row = div()
@@ -2160,18 +2273,19 @@ impl Root {
             .items_center()
             .gap_y(z(2.0));
         let mut urls = Vec::new();
-        for (i, piece) in pieces.into_iter().enumerate() {
+        for (i, piece) in pieces.iter().enumerate() {
             match piece {
-                Piece::Text(r) => {
+                TextPiece::Text(r) => {
                     if !(r.text.is_empty() || only_emoji) {
                         // 長い文は行いっぱいで折り返す（flex_wrap の中では幅を絞らないとはみ出す）
-                        row = row.child(div().max_w_full().child(r.element_with(
+                        row = row.child(div().max_w_full().child(r.clone().element_with(
                             SharedString::from(format!("{key}_{i}")),
                             Some(on_spoiler.clone()),
                         )));
                     }
                 }
-                Piece::Emoji { name, id, animated } => {
+                TextPiece::Emoji { name, id, animated } => {
+                    let animated = *animated;
                     let url = emoji_url(id, animated);
                     let face = match imgs::get(&url) {
                         Img::Ready(img_) => div().size(z(size)).child(
@@ -2182,16 +2296,16 @@ impl Root {
                         ),
                         _ => div().size(z(size)),
                     };
-                    let big = format!(
-                        "https://cdn.discordapp.com/emojis/{id}.{}?size=512",
-                        if animated { "gif" } else { "png" }
-                    );
                     row = row.child(
                         face.id(SharedString::from(format!("{key}_e{i}")))
                             .tooltip(tip(format!(":{name}:")))
                             .when(only_emoji, |d| d.mr(z(4.0)))
                             .when(emoji_preview, |d| {
                                 // StickerEmojiPreview: 押した区画（Root）で大きい画像を開く
+                                let big = format!(
+                                    "https://cdn.discordapp.com/emojis/{id}.{}?size=512",
+                                    if animated { "gif" } else { "png" }
+                                );
                                 let root = self.this.clone();
                                 d.cursor_pointer().on_click(move |_, window, cx| {
                                     let _ = root.update(cx, |r, cx| {
@@ -3139,5 +3253,43 @@ mod tests {
         assert_eq!(r.mono.len(), 2);
         let hidden = preview_rich("||ひみつ||", false);
         assert_eq!(hidden.spoilers.len(), 1);
+    }
+
+    /// 文の組み立て: 絵文字が無ければ1つの文字で (編集済) もその中、絵文字があればそこで切る。
+    /// メンションは表示名に色を付け、ClickableMentions のときだけ押せる
+    #[test]
+    fn text_pieces_split_at_emoji_and_mark_mentions() {
+        use super::{build_text_pieces, md, TextPiece};
+        let spans = |s: &str| match md::blocks(s).into_iter().next() {
+            Some(md::Block::Text { spans, .. }) => spans,
+            _ => panic!("text block"),
+        };
+        let mentions = vec![("@Bob".to_string(), "42".to_string())];
+        let plain = build_text_pieces(
+            &spans("hi @Bob https://a.com"),
+            &mentions,
+            true,
+            true,
+            true,
+            false,
+        );
+        let [TextPiece::Text(r)] = &plain[..] else {
+            panic!("one text piece")
+        };
+        assert!(r.text.starts_with("hi @Bob https://a.com"));
+        assert!(r.text.ends_with(")"), "(edited) is inside the text");
+        assert_eq!(r.links.len(), 2, "mention + url");
+        let off = build_text_pieces(&spans("hi @Bob"), &mentions, false, true, false, false);
+        let [TextPiece::Text(r)] = &off[..] else {
+            panic!("one text piece")
+        };
+        assert!(r.links.is_empty());
+        assert_eq!(r.styles.len(), 1, "mention is still colored");
+        let emoji = build_text_pieces(&spans("a <:blob:123> b"), &[], true, true, false, false);
+        assert!(matches!(
+            &emoji[..],
+            [TextPiece::Text(_), TextPiece::Emoji { name, id, animated: false }, TextPiece::Text(r)]
+                if name == "blob" && id == "123" && &*r.text == " b"
+        ));
     }
 }

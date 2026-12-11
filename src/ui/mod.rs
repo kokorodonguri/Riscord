@@ -256,6 +256,14 @@ pub struct BodyCache {
     /// MentionFix などで本文を書き換えない（借りたまま）ときは、これが同じなら入れ直さない
     pub names_key: Option<(u64, usize, usize)>,
     pub blocks: Rc<[crate::markdown::Block]>,
+    /// 文の塊ごとの組み立て済みの文字（blocks を作り直したら捨てる）
+    pub texts: Vec<Option<TextCache>>,
+}
+
+/// 1つの文の塊の組み立て結果と、そのときの見た目の条件（スポイラー・メンション・色など）の目印
+pub struct TextCache {
+    pub stamp: u64,
+    pub pieces: Rc<[message::TextPiece]>,
 }
 
 /// 本文の控えの上限。

@@ -1011,6 +1011,9 @@ pub struct MemberListCache {
     /// 各行の上端（仮想スクロール用の累積高さ）
     pub tops: Vec<f32>,
     pub height: f32,
+    /// オンラインの人数（MemberCounter が初めて聞いたときに数える）。
+    /// 入れ替わりは member_ver を上げて作り置きごと作り直すので、ここで古くならない
+    pub online: Option<usize>,
 }
 
 impl MemberListCache {

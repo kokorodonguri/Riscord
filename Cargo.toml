@@ -7,7 +7,7 @@ resolver = "2"
 name = "riscord"
 version = "0.4.2"
 edition = "2021"
-# 依存のうち一番新しい Rust を求めるのは oo7 0.6（1.92）。vendor/ の gpui・gpui-base パッチも 1.93・1.95 の機能を外してこの版に合わせている
+# 依存のうち一番新しい Rust を求めるのは oo7 0.6（1.92）。vendor/ の gpui・gpui-base・gpui-pre-platform パッチも 1.93・1.95 の機能を外してこの版に合わせている
 rust-version = "1.92"
 
 [dependencies]
@@ -88,6 +88,8 @@ gpui-pre-util = { path = "vendor/gpui-pre-util" }
 gpui-pre = { path = "vendor/gpui-pre" }
 # Rust 1.95 より前でもビルドできるよう、AtomicU64::try_update を使わない版。
 gpui-base = { path = "vendor/gpui-base" }
+# Rust 1.95 より前でもビルドできるよう、cfg_select! を #[cfg] に書き換えた版。
+gpui-pre-platform = { path = "vendor/gpui-pre-platform" }
 # Linux から Windows 版をクロスビルドできるよう、fxc.exe がないときはシェーダーを起動時にコンパイルする版。
 # Windows 上でのビルドは元と同じく fxc.exe で事前コンパイルする
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

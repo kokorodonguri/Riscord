@@ -40,7 +40,7 @@ jobs:
             os: macos-15
             target: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -94,7 +94,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent out/Riscord.app out/riscord-${{ matrix.name }}.zip
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: riscord-${{ matrix.name }}
           path: |
@@ -102,3 +102,42 @@ jobs:
             target/${{ matrix.target }}/release/riscord.exe
             out/riscord-${{ matrix.name }}.zip
           if-no-files-found: error
+
+  # Cargo.toml の rust-version（MSRV）でもビルドが通るかを確かめる（check だけ）
+  msrv:
+    name: msrv (linux-x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake libasound2-dev libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
+
+      # Cargo.toml の rust-version と揃える（上げるときは両方を直す）
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.92.0
+
+      - name: Check toolchain matches rust-version
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          case "$(rustc --version)" in
+            "rustc $msrv"|"rustc $msrv."*) ;;
+            *) echo "::error::rust-version $msrv とジョブの toolchain（$(rustc --version)）が食い違っています"; exit 1 ;;
+          esac
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: msrv
+
+      - name: Check
+        run: cargo check --locked

@@ -18,7 +18,10 @@ set -euo pipefail
 export PATH=$HOME/.local/bin:$HOME/.local/llvm18/bin:$PATH
 # Opus の CMake は clang-cl に SSE4.1/AVX2 用のフラグを付けないので、その部分を外して別にビルドしておく
 OPUS_OUT=$HOME/build/opus-win
-SRC=$(ls -d ~/.cargo/registry/src/*/libopus_sys-0.3.3/opus | head -1)
+# libopus_sys の版は Cargo.lock から読む（依存を上げたときにここを直し忘れないように）
+OPUS_SYS_VER=$(awk '$0 == "name = \"libopus_sys\"" { getline; gsub(/^version = "|"$/, ""); print; exit }' ~/build/riscord/Cargo.lock)
+[ -n "$OPUS_SYS_VER" ] || { echo "Cargo.lock に libopus_sys が見つかりません" >&2; exit 1; }
+SRC=$(ls -d ~/.cargo/registry/src/*/libopus_sys-"$OPUS_SYS_VER"/opus | head -1)
 X=$HOME/.cache/cargo-xwin/xwin
 FL="-nologo -MD -Brepro --target=x86_64-pc-windows-msvc -W0 -Wno-unused-command-line-argument -fuse-ld=lld-link /imsvc $X/crt/include /imsvc $X/sdk/include/ucrt /imsvc $X/sdk/include/um /imsvc $X/sdk/include/shared"
 OPUS_ARGS=(
@@ -50,7 +53,7 @@ fi
 export OPUS_LIB_DIR=$OPUS_OUT OPUS_STATIC=1
 cd ~/build/riscord
 # pipefail で cargo の失敗をそのまま返す（grep が何も出さなくても失敗にしないよう || true で包む）
-cargo xwin build --release --target x86_64-pc-windows-msvc 2>&1 | { grep -v "warning: ring@" || true; } | tail -5
+cargo xwin build --release --locked --target x86_64-pc-windows-msvc 2>&1 | { grep -v "warning: ring@" || true; } | tail -5
 EOF
 mkdir -p dist
 scp -q "$HOST:build/riscord/target/x86_64-pc-windows-msvc/release/riscord.exe" dist/

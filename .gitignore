@@ -9,6 +9,9 @@
 /android/app/build/
 /android/local.properties
 /android/app/src/main/jniLibs/
+/android/.kotlin/
+/android/.idea/
+*.iml
 
 # Serena（ローカルの LSP ツール）の作業領域
 /.serena/

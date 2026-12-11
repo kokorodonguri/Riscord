@@ -3,6 +3,17 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+// 版は Cargo.toml の version から取る。versionCode は major*10000 + minor*100 + patch（0.4.2 → 402）
+val cargoVersionParts: List<Int> = providers.fileContents(layout.projectDirectory.file("../../Cargo.toml")).asText.get()
+    .lineSequence()
+    .firstNotNullOfOrNull { Regex("^version = \"(\\d+)\\.(\\d+)\\.(\\d+)\"$").find(it) }
+    ?.groupValues?.drop(1)?.map(String::toInt)
+    ?: error("Cargo.toml から version を読めませんでした")
+val cargoVersion = cargoVersionParts.joinToString(".")
+val cargoVersionCode: Int = cargoVersionParts.let { (major, minor, patch) ->
+    require(minor < 100 && patch < 100) { "versionCode を作れない版です: $cargoVersion" }
+    major * 10000 + minor * 100 + patch
+}
 android {
     namespace = "io.github.kokorodonguri.riscord"
     compileSdk = 35
@@ -11,8 +22,8 @@ android {
         minSdk = 29
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 402
-        versionName = "0.4.2"
+        versionCode = cargoVersionCode
+        versionName = cargoVersion
         ndk { abiFilters += "arm64-v8a" }
     }
     // release の署名鍵は環境変数から読む（CI では secrets）。無い環境では未署名の release しか作れない

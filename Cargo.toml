@@ -18,6 +18,8 @@ futures-channel = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+# 添付のバイト列を、429 で送り直すたびに複製せず使い回す（src/net.rs の upload_form）
+bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "multipart"] }
 serde = { version = "1", features = ["derive"] }
 # raw_value: ゲートウェイの d を使う種類のときだけ解析する（src/net.rs の GatewayFrame）
@@ -41,7 +43,7 @@ flate2 = "1.1"
 # 画像の貼り付け。Wayland ネイティブのクリップボードにも対応させる
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
 # ＋メニューの「ファイルをアップロード」のファイル選択ダイアログ。Linux は xdg-desktop-portal 経由（GTK を直接リンクしない）
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # QR コードでのログイン（src/login.rs）。Remote Auth の鍵は RSA-OAEP(SHA-256)、QR は自前で描くので画像出力は使わない
 rsa = { version = "0.9", features = ["sha2"] }
 sha2 = "0.10"
@@ -63,8 +65,8 @@ nnnoiseless = { version = "0.5", default-features = false }
 gstreamer = "0.23"
 gstreamer-app = "0.23"
 gstreamer-video = "0.23"
-# 画面共有で共有する画面を選ぶ（xdg-desktop-portal の ScreenCast）。rfd と同じ版
-ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
+# 画面共有で共有する画面を選ぶ（xdg-desktop-portal の ScreenCast）。gpui と同じ版（async-io は gpui 側で有効になる）
+ashpd = { version = "0.13", default-features = false, features = ["screencast"] }
 
 [dev-dependencies]
 # src/gateway.rs のテストで時間を進める（tokio::time::advance・start_paused）

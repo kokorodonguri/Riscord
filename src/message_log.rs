@@ -67,6 +67,86 @@ pub struct MessageLog {
     pub path: PathBuf,
     /// 記録しているアカウントのユーザー ID。別のアカウントでログインし直したら記録を捨てる
     owner: Option<String>,
+    /// 裏で書いた結果。失敗したら true になり、次の save_if_due で変更ありに戻して試し直す
+    background_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// 裏で書く仕事。1 本のスレッドで順に書くので、古い内容が新しい内容を上書きしない
+enum WriteJob {
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+    /// それまでの書き込みが終わったら知らせる
+    Barrier(std::sync::mpsc::SyncSender<()>),
+}
+
+fn writer() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<WriteJob>> {
+    static W: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<WriteJob>>> =
+        std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<WriteJob>();
+        std::thread::Builder::new()
+            .name("message-log".into())
+            .spawn(move || {
+                for job in rx {
+                    match job {
+                        WriteJob::Write {
+                            path,
+                            bytes,
+                            failed,
+                        } => {
+                            if let Err(e) = write_atomic(&path, &bytes) {
+                                eprintln!("メッセージの記録を保存できませんでした: {e}");
+                                failed.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        WriteJob::Barrier(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .expect("message-log writer");
+        std::sync::Mutex::new(tx)
+    })
+}
+
+/// 裏の書き込みが終わるのを待つ（同期で書く・消す前に。順番が入れ替わらないように）
+fn wait_background_writes() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if writer().lock().unwrap().send(WriteJob::Barrier(tx)).is_ok() {
+        let _ = rx.recv();
+    }
+}
+
+/// 一時ファイルに書いてディスクまで書き切ってから置き換える（書きかけや電源断で前の記録を壊さない）
+fn write_atomic(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = p.with_extension("json.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, p)?;
+    crate::cache::sync_parent(p);
+    Ok(())
 }
 
 pub fn path_for(profile: Option<&str>) -> PathBuf {
@@ -85,6 +165,8 @@ pub fn snowflake_cmp(a: &str, b: &str) -> Ordering {
 impl MessageLog {
     /// ログアウト時にメモリとディスクの記録を破棄する。
     pub fn discard(&mut self) -> std::io::Result<()> {
+        // 裏で書きかけの記録が、消したあとに戻ってこないように
+        wait_background_writes();
         let path = self.path.clone();
         self.dirty_since = None;
         *self = Self::default();
@@ -114,11 +196,17 @@ impl MessageLog {
                 eprintln!("メッセージの記録の権限を変更できませんでした: {e}");
             }
         }
-        let Some(stored) = std::fs::read(&self.path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Stored>(&b).ok())
-        else {
+        let Ok(bytes) = std::fs::read(&self.path) else {
             return;
+        };
+        let stored = match serde_json::from_slice::<Stored>(&bytes) {
+            Ok(stored) => stored,
+            Err(e) => {
+                // 読めない記録は、次の保存で上書きして失わないよう別の名前で残す
+                eprintln!("メッセージの記録を読めませんでした（{e}）。.corrupt として残します");
+                let _ = std::fs::rename(&self.path, self.path.with_extension("json.corrupt"));
+                return;
+            }
         };
         // 別のアカウントの記録は読まない（次に保存するとき今のアカウントの記録で上書きされる）
         if let (Some(me), Some(owner)) = (&self.owner, &stored.owner) {
@@ -293,6 +381,14 @@ impl MessageLog {
 
     /// 変更から少し経っていれば保存する。次に保存すべきまでの時間を返す
     pub fn save_if_due(&mut self) -> Option<Duration> {
+        if self
+            .background_failed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            // 裏の書き込みに失敗した: 変更ありに戻して、間を空けて試し直す
+            self.dirty_since.get_or_insert_with(Instant::now);
+            self.save_failed();
+        }
         let since = self.dirty_since?;
         let elapsed = since.elapsed();
         if elapsed < SAVE_DELAY {
@@ -304,25 +400,50 @@ impl MessageLog {
                 return Some(at - now);
             }
         }
-        if self.flush() {
-            None
+        self.flush_in_background();
+        None
+    }
+
+    /// 書き出しを裏のスレッドに任せる（UI スレッドでファイルを書いて fsync を待たない）。
+    /// 失敗は background_failed で知らされ、次の save_if_due で試し直す
+    fn flush_in_background(&mut self) {
+        let Some(bytes) = self.serialize() else {
+            self.save_failed();
+            return;
+        };
+        if self.path.as_os_str().is_empty() {
+            self.dirty_since = None;
+            return;
+        }
+        let job = WriteJob::Write {
+            path: self.path.clone(),
+            bytes,
+            failed: self.background_failed.clone(),
+        };
+        if writer().lock().unwrap().send(job).is_ok() {
+            self.dirty_since = None;
+            self.save_failures = 0;
+            self.retry_at = None;
         } else {
-            self.retry_at
-                .map(|at| at.saturating_duration_since(Instant::now()))
+            self.save_failed();
         }
     }
 
-    /// 変更があれば書き出す。書けなかったら変更ありのまま残して false（間を空けて試し直す）
-    pub fn flush(&mut self) -> bool {
-        if self.dirty_since.is_none() {
-            return true;
-        }
+    fn serialize(&self) -> Option<Vec<u8>> {
         let stored = Stored {
             owner: self.owner.clone(),
             deleted: self.deleted.values().cloned().collect(),
             edited: self.edited.values().cloned().collect(),
         };
-        let Ok(bytes) = serde_json::to_vec(&stored) else {
+        serde_json::to_vec(&stored).ok()
+    }
+
+    /// 変更があればこの場で書き出す（終了時など）。書けなかったら変更ありのまま残して false（間を空けて試し直す）
+    pub fn flush(&mut self) -> bool {
+        if self.dirty_since.is_none() {
+            return true;
+        }
+        let Some(bytes) = self.serialize() else {
             return self.save_failed();
         };
         if self.path.as_os_str().is_empty() {
@@ -330,31 +451,9 @@ impl MessageLog {
             self.dirty_since = None;
             return true;
         }
-        let p = self.path.clone();
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // 書きかけで落ちても前の記録を壊さない
-        let tmp = p.with_extension("json.tmp");
-        let save = || -> std::io::Result<()> {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            file.set_len(0)?;
-            file.write_all(&bytes)?;
-            std::fs::rename(&tmp, &p)
-        };
-        match save() {
+        // 裏で書きかけの古い内容が、あとからこの内容を上書きしないように
+        wait_background_writes();
+        match write_atomic(&self.path, &bytes) {
             Ok(()) => {
                 self.dirty_since = None;
                 self.save_failures = 0;

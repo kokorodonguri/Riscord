@@ -42,857 +42,6 @@ pub fn status_label(s: &str) -> &'static str {
     }
 }
 
-// ---- トークン ----
-pub fn token_path(profile: Option<&str>) -> PathBuf {
-    crate::profile::account_dir(profile).join("token")
-}
-
-/// 設定フォルダの親。テスト中は本物の設定（トークン・settings.json・テーマ）に触らないよう一時フォルダにする
-pub fn config_root() -> PathBuf {
-    if cfg!(test) {
-        return std::env::temp_dir().join(format!("riscord-test-config-{}", std::process::id()));
-    }
-    if crate::demo::enabled() {
-        // デモでは本物の設定・トークンを読み書きしない
-        return std::env::temp_dir().join(format!("riscord-demo-config-{}", std::process::id()));
-    }
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-/// 控え（起動用のスナップショット・アイコン）を置くフォルダの親。テスト・デモでは本物に触らない
-pub fn cache_root() -> PathBuf {
-    if cfg!(test) {
-        return std::env::temp_dir().join(format!("riscord-test-cache-{}", std::process::id()));
-    }
-    if crate::demo::enabled() {
-        return std::env::temp_dir().join(format!("riscord-demo-cache-{}", std::process::id()));
-    }
-    dirs::cache_dir().unwrap_or_else(config_root)
-}
-
-pub fn load_token(profile: Option<&str>) -> Option<String> {
-    std::fs::read_to_string(token_path(profile))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-pub fn save_token(profile: Option<&str>, token: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let p = token_path(profile);
-    std::fs::create_dir_all(p.parent().unwrap())?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600); // 自分だけ読める
-    }
-    // Windows では ACL を設定せず、置き場所（%APPDATA% の下）から継承した ACL のままにする。
-    // 既定では本人・SYSTEM・Administrators だけが読める。本人だけに絞るには windows-sys を直接の依存に
-    // 加える必要があるので、今は見送っている（OS の資格情報ストアへの移行も、ログアウトされる利用者が出るため将来の課題）
-    let mut file = opts.open(&p)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.set_len(0)?;
-    file.write_all(token.as_bytes())
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn saving_token_restricts_existing_file_permissions() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let profile = Some("token-permissions-test");
-    let path = token_path(profile);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, "old token").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-    save_token(profile, "new token").unwrap();
-
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new token");
-    std::fs::remove_file(path).unwrap();
-}
-
-/// ローカルのサーバーフォルダ。Discord の設定とは同期しない。
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct GuildFolder {
-    pub id: String,
-    pub name: String,
-    pub color: u32,
-    pub collapsed: bool,
-    pub guild_ids: Vec<String>,
-}
-
-impl Default for GuildFolder {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            color: 0x5865f2,
-            collapsed: false,
-            guild_ids: Vec::new(),
-        }
-    }
-}
-
-// ---- 設定 ----
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub enabled_plugins: Vec<String>,
-    pub zoom: f32,
-    pub font_size: f32,
-    /// 設定画面で選んだフォント（ファミリー名）。空ならテーマか既定のフォント
-    pub font: String,
-    pub compact: bool,
-    /// スクロールの速さ（既定に掛ける倍率）。マウスホイールとタッチパッドで別
-    pub wheel_speed: f32,
-    pub touchpad_speed: f32,
-    /// テーマ: "builtin:black" などの組み込み、または themes/ のファイル名
-    pub theme: String,
-    /// 設定画面で色ごとに変えたもの（キー → #rrggbb）。テーマより優先
-    pub color_overrides: std::collections::BTreeMap<String, String>,
-    /// 設定画面で指定したチャット欄の背景画像（テーマより優先）
-    pub background: theme::Background,
-    pub status: String,
-    /// アクティビティに「Riscord をプレイ中」を出す
-    pub show_activity: bool,
-    /// 次に開始する画面共有の画質
-    pub stream_quality: crate::golive::media::QualityPreset,
-    // ---- 音声 ----
-    pub input_device: Option<String>,
-    pub output_device: Option<String>,
-    /// true = プッシュトゥトーク
-    pub ptt: bool,
-    pub ptt_key: Option<String>,
-    /// 音声検出のしきい値 (dB)
-    pub vad_db: f32,
-    /// マイクのノイズ抑制（RNNoise）
-    pub noise_suppression: bool,
-    pub in_gain: f32,
-    pub out_gain: f32,
-    pub self_mute: bool,
-    pub self_deaf: bool,
-    /// サーバーレールの並び（ドラッグで並べ替えたもの）。ここにないサーバーは後ろに元の順で並ぶ。
-    /// Riscord の中だけの並びで、Discord の設定には書かない
-    pub guild_order: Vec<String>,
-    pub guild_folders: Vec<GuildFolder>,
-    /// 閉じているチャンネルカテゴリ
-    pub collapsed_categories: std::collections::BTreeSet<String>,
-    /// この端末のチャンネル一覧で非表示にした ID
-    pub hidden_channels: std::collections::BTreeSet<String>,
-    /// ミュートしたチャンネルを隠すサーバー
-    pub hide_muted_guilds: std::collections::BTreeSet<String>,
-    /// サーバーごとに最後に開いたチャンネル（DM はキー ""）
-    pub last_channels: std::collections::BTreeMap<String, String>,
-    /// チャンネル一覧・メンバー一覧の横幅（境界をドラッグして変える。0 は既定の幅）
-    pub channel_pane_width: f32,
-    pub member_pane_width: f32,
-}
-
-impl Settings {
-    pub fn channel_hidden(&self, channel: &Channel) -> bool {
-        self.hidden_channels.contains(&channel.id)
-            || channel
-                .parent_id
-                .as_ref()
-                .is_some_and(|id| self.hidden_channels.contains(id))
-    }
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings {
-            enabled_plugins: Vec::new(),
-            zoom: 1.0,
-            font_size: 16.0,
-            font: String::new(),
-            compact: false,
-            // 1ノッチ 100px（ブラウザ版 Discord と同じくらい）
-            wheel_speed: 2.5,
-            touchpad_speed: 2.0,
-            theme: "builtin:black".into(),
-            color_overrides: Default::default(),
-            background: Default::default(),
-            status: "online".into(),
-            show_activity: true,
-            stream_quality: Default::default(),
-            input_device: None,
-            output_device: None,
-            ptt: false,
-            ptt_key: None,
-            vad_db: -40.0,
-            noise_suppression: false,
-            in_gain: 1.0,
-            out_gain: 1.0,
-            self_mute: false,
-            self_deaf: false,
-            guild_order: Vec::new(),
-            guild_folders: Vec::new(),
-            collapsed_categories: Default::default(),
-            last_channels: Default::default(),
-            hidden_channels: Default::default(),
-            hide_muted_guilds: Default::default(),
-            channel_pane_width: PANE_DEFAULT,
-            member_pane_width: PANE_DEFAULT,
-        }
-    }
-}
-
-pub fn db_to_lin(db: f32) -> f32 {
-    10f32.powf(db / 20.0)
-}
-
-pub fn lin_to_db(v: f32) -> f32 {
-    20.0 * v.max(1e-6).log10()
-}
-
-pub fn settings_path(profile: Option<&str>) -> PathBuf {
-    token_path(profile).with_file_name("settings.json")
-}
-
-/// ペインの横幅（チャンネル一覧・メンバー一覧）
-pub const PANE_DEFAULT: f32 = 240.0;
-pub const CHANNEL_PANE_RANGE: (f32, f32) = (160.0, 480.0);
-pub const MEMBER_PANE_RANGE: (f32, f32) = (180.0, 480.0);
-/// サーバーレールの幅
-pub const RAIL_W: f32 = 72.0;
-/// 横に並べるペインを広げても、チャット欄にはこれだけ残す
-pub const MIN_CHAT_W: f32 = 360.0;
-/// これより狭い画面ではチャンネル一覧を重ねて出す（幅を取り合わない）
-pub const COMPACT_W: f32 = 700.0;
-
-fn pane_clamp(w: f32, (lo, hi): (f32, f32)) -> f32 {
-    if w > 0.0 && w.is_finite() {
-        w.clamp(lo, hi)
-    } else {
-        PANE_DEFAULT
-    }
-}
-
-/// 保存した横幅を、画面に収まる実際の幅にする。メンバー一覧が横に並ぶときは mem に保存した幅を渡す。
-/// チャット欄が MIN_CHAT_W より狭くなるなら、先にメンバー一覧、次にチャンネル一覧を最小まで縮める
-pub fn fit_panes(screen_w: f32, ch: f32, mem: Option<f32>) -> (f32, f32) {
-    let mut ch = pane_clamp(ch, CHANNEL_PANE_RANGE);
-    let mut mem = mem.map_or(0.0, |m| pane_clamp(m, MEMBER_PANE_RANGE));
-    if screen_w < COMPACT_W {
-        return (ch, mem);
-    }
-    let mut over = ch + mem - (screen_w - RAIL_W - MIN_CHAT_W);
-    if over > 0.0 && mem > 0.0 {
-        let m = (mem - over).max(MEMBER_PANE_RANGE.0);
-        over -= mem - m;
-        mem = m;
-    }
-    if over > 0.0 {
-        ch = (ch - over).max(CHANNEL_PANE_RANGE.0);
-    }
-    (ch, mem)
-}
-
-pub fn load_settings(profile: Option<&str>) -> Settings {
-    let p = settings_path(profile);
-    let read = |path: &std::path::Path| {
-        std::fs::read(path)
-            .ok()
-            .and_then(|s| serde_json::from_slice(&s).ok())
-    };
-    if let Some(settings) = read(&p) {
-        return settings;
-    }
-    if p.exists() {
-        eprintln!(
-            "設定を読めませんでした。バックアップから復旧します: {}",
-            p.display()
-        );
-    }
-    read(&p.with_extension("json.bak")).unwrap_or_default()
-}
-
-pub fn save_settings(profile: Option<&str>, s: &Settings) -> std::io::Result<()> {
-    let p = settings_path(profile);
-    std::fs::create_dir_all(p.parent().unwrap())?;
-    let bytes = serde_json::to_vec_pretty(s)?;
-    let tmp = p.with_extension("json.tmp");
-    crate::cache::write_private(&tmp, &bytes)?;
-    if let Ok(old) = std::fs::read(&p) {
-        if serde_json::from_slice::<Settings>(&old).is_ok() {
-            let backup_tmp = p.with_extension("json.bak.tmp");
-            crate::cache::write_private(&backup_tmp, &old)?;
-            std::fs::rename(backup_tmp, p.with_extension("json.bak"))?;
-        }
-    }
-    std::fs::rename(tmp, p)
-}
-
-fn language_path() -> PathBuf {
-    // 言語は全アカウントで共通
-    crate::profile::shared_dir().join("language")
-}
-
-/// 起動時に保存した言語を読む。まだ選んでいなければ、前から使っている人（設定ファイルがある）は日本語、
-/// 初めての人は OS の言語に合わせる
-pub fn init_language() {
-    let saved = std::fs::read_to_string(language_path())
-        .ok()
-        .and_then(|s| crate::i18n::parse_setting(&s));
-    let setting = match saved {
-        Some(s) => s,
-        None if settings_path(None).exists() => crate::i18n::JA,
-        None => crate::i18n::AUTO,
-    };
-    crate::i18n::set_setting(setting);
-}
-
-/// 設定画面で選んだ言語に切り替えて保存する
-pub fn choose_language(setting: &'static str) -> std::io::Result<()> {
-    crate::i18n::set_setting(setting);
-    let path = language_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, setting)
-}
-
-pub fn themes_dir() -> PathBuf {
-    // テーマはどのプロファイル（アカウント）でも共有する
-    theme::themes_dir(&crate::profile::shared_dir())
-}
-
-/// themes/ の中身が変わったら知らせる（1秒ごとに更新時刻を見るだけの軽いスレッド）
-pub fn watch_themes(ctx: Waker) -> Receiver<()> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let dir = themes_dir();
-    let stamp = move || -> Vec<(PathBuf, std::time::SystemTime)> {
-        let mut v: Vec<_> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
-            .collect();
-        v.sort();
-        v
-    };
-    let _ = std::thread::Builder::new()
-        .name("theme-watch".into())
-        .spawn(move || {
-            let mut last = stamp();
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                let now = stamp();
-                if now != last {
-                    last = now;
-                    if tx.send(()).is_err() {
-                        return;
-                    }
-                    ctx.wake();
-                }
-            }
-        });
-    rx
-}
-
-/// OS のファイル選択ダイアログを別スレッドで開く（開いている間も画面を止めない）。選ばれたファイルが届く（取り消しなら空）
-pub fn spawn_file_dialog(
-    ctx: &Waker,
-    title: &str,
-    many: bool,
-    filter: Option<(&str, &[&str])>,
-) -> Receiver<Vec<PathBuf>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let ctx = ctx.clone();
-    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
-    if let Some((name, exts)) = filter {
-        dialog = dialog.add_filter(name, exts);
-    }
-    std::thread::spawn(move || {
-        // Linux では xdg-desktop-portal と D-Bus でやり取りするので、その間だけ小さなランタイムを使う
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return;
-        };
-        let paths: Vec<PathBuf> = if many {
-            rt.block_on(dialog.pick_files())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        } else {
-            rt.block_on(dialog.pick_file())
-                .into_iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        };
-        let _ = tx.send(paths);
-        ctx.wake();
-    });
-    rx
-}
-
-/// 開いてよい URL か（http(s) と steam のみ。file: や UNC パスなどは開かない）
-pub fn url_allowed(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("steam://")
-}
-
-/// GPUI の cx.open_url の代わり。埋め込みなど外から来た URL もあるので、必ず url_allowed を通す
-pub fn open_link(cx: &mut gpui::App, url: &str) {
-    if url_allowed(url) {
-        cx.open_url(url);
-    }
-}
-
-/// URL を既定のアプリで開く（http(s) と steam のみ）
-pub fn open_url(url: &str) {
-    if !url_allowed(url) {
-        return;
-    }
-    #[cfg(windows)]
-    let _ = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-}
-
-/// フォルダをファイルマネージャで開く
-pub fn open_folder(path: &std::path::Path) {
-    let _ = std::fs::create_dir_all(path);
-    #[cfg(windows)]
-    let cmd = "explorer";
-    #[cfg(target_os = "macos")]
-    let cmd = "open";
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let cmd = "xdg-open";
-    let _ = std::process::Command::new(cmd).arg(path).spawn();
-}
-
-// ---- ヘルパー ----
-pub fn local_dt(ts: &str) -> Option<DateTime<Local>> {
-    DateTime::parse_from_rfc3339(ts)
-        .ok()
-        .map(|t| t.with_timezone(&Local))
-}
-
-pub fn fmt_time(ts: &str) -> String {
-    let Some(t) = local_dt(ts) else {
-        return String::new();
-    };
-    let today = Local::now().date_naive();
-    let d = t.date_naive();
-    if d == today {
-        tr!("今日 {}", "Today at {}", "今天 {}", t.format("%H:%M"))
-    } else if today.pred_opt() == Some(d) {
-        tr!("昨日 {}", "Yesterday at {}", "昨天 {}", t.format("%H:%M"))
-    } else {
-        t.format("%Y/%m/%d %H:%M").to_string()
-    }
-}
-
-pub fn name_color(id: &str) -> Color32 {
-    let h = id
-        .bytes()
-        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-    let palette = [
-        Color32::from_rgb(0x5a, 0xb4, 0xf0),
-        Color32::from_rgb(0xf0, 0x8c, 0x5a),
-        Color32::from_rgb(0x7c, 0xd0, 0x7a),
-        Color32::from_rgb(0xd0, 0x7a, 0xc8),
-        Color32::from_rgb(0xe8, 0xc8, 0x50),
-        Color32::from_rgb(0x8a, 0x9c, 0xf5),
-    ];
-    palette[(h as usize) % palette.len()]
-}
-
-pub fn initials(name: &str) -> String {
-    let words: Vec<&str> = name.split_whitespace().collect();
-    if words.len() > 1 {
-        words
-            .iter()
-            .filter_map(|w| w.chars().next())
-            .take(3)
-            .collect()
-    } else {
-        name.chars().take(2).collect()
-    }
-}
-
-/// AutoAnimate（動くアイコンを常に動かす）と High-Res Profile Images（大きい画像）。App が毎回の poll で入れる
-pub static ICON_ANIMATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static ICON_HIRES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// アイコンの拡張子と大きさ（同梱プラグインの設定を反映）
-fn icon_ext(hash: &str, size: u32) -> (&'static str, u32) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let ext = if hash.starts_with("a_") && ICON_ANIMATE.load(Relaxed) {
-        "gif"
-    } else {
-        "png"
-    };
-    (ext, if ICON_HIRES.load(Relaxed) { 512 } else { size })
-}
-
-pub fn user_avatar_url(u: &User) -> String {
-    match &u.avatar {
-        Some(h) => {
-            let (ext, size) = icon_ext(h, 80);
-            format!(
-                "https://cdn.discordapp.com/avatars/{}/{}.{ext}?size={size}",
-                u.id, h
-            )
-        }
-        None => {
-            let n = u.id.parse::<u64>().map(|i| (i >> 22) % 6).unwrap_or(0);
-            format!("https://cdn.discordapp.com/embed/avatars/{n}.png")
-        }
-    }
-}
-
-/// CDN のハッシュ（英数字と _）だけを URL に入れる
-fn cdn_hash(h: &str) -> Option<&str> {
-    (!h.is_empty() && h.len() <= 64 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        .then_some(h)
-}
-
-/// サーバー別のアバター。なければユーザーのアバター（動くアバターも軽くするため静止画で取る）
-pub fn member_avatar_url(guild_id: &str, user: &User, member: Option<&Member>) -> String {
-    match member.and_then(|m| m.avatar.as_deref()).and_then(cdn_hash) {
-        Some(h) => {
-            let (ext, size) = icon_ext(h, 80);
-            format!(
-                "https://cdn.discordapp.com/guilds/{guild_id}/users/{}/avatars/{h}.{ext}?size={size}",
-                user.id
-            )
-        }
-        None => user_avatar_url(user),
-    }
-}
-
-/// アバターデコレーションの画像（静止画。動く版は CPU とメモリを使うので取らない）
-pub fn decoration_url(asset: &str) -> Option<String> {
-    cdn_hash(asset).map(|a| {
-        format!("https://cdn.discordapp.com/avatar-decoration-presets/{a}.png?size=96&passthrough=false")
-    })
-}
-
-/// メンバー（サーバー別 → ユーザー）か、ユーザーのデコレーション
-pub fn decoration_for(user: &User, member: Option<&Member>) -> Option<String> {
-    member
-        .and_then(Member::decoration_asset)
-        .or_else(|| user.decoration_asset())
-        .and_then(decoration_url)
-}
-
-pub fn guild_icon_url(g: &Guild) -> Option<String> {
-    g.icon.as_ref().map(|h| {
-        let (ext, size) = icon_ext(h, 96);
-        format!(
-            "https://cdn.discordapp.com/icons/{}/{}.{ext}?size={size}",
-            g.id, h
-        )
-    })
-}
-
-pub fn dm_icon_url(c: &Channel) -> Option<String> {
-    if let Some(h) = &c.icon {
-        Some(format!(
-            "https://cdn.discordapp.com/channel-icons/{}/{}.png?size=80",
-            c.id, h
-        ))
-    } else if c.recipients.len() == 1 {
-        Some(user_avatar_url(&c.recipients[0]))
-    } else {
-        None
-    }
-}
-
-pub fn member_role_color(member: &Member, roles: &[Role]) -> Option<Color32> {
-    let role = roles
-        .iter()
-        .filter(|r| member.roles.contains(&r.id))
-        .max_by_key(|r| r.position)?;
-    (role.color != 0).then(|| {
-        Color32::from_rgb(
-            (role.color >> 16) as u8,
-            (role.color >> 8) as u8,
-            role.color as u8,
-        )
-    })
-}
-
-/// 幅・高さを最大サイズに収まるよう縮める
-pub fn fit_size(w: Option<u32>, h: Option<u32>, max: (f32, f32)) -> Option<(f32, f32)> {
-    let (w, h) = (w? as f32, h? as f32);
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let scale = (max.0 / w).min(max.1 / h).min(1.0);
-    Some((w * scale, h * scale))
-}
-
-/// チャット内の画像の大きさ。スマホのスクショのような縦長は、枠の高さのままだと
-/// 細すぎて読めないので、高さが幅の 1.5 倍を超えるものは高さを 1.75 倍（最大 720）まで伸ばす
-pub fn fit_media(w: Option<u32>, h: Option<u32>, max: (f32, f32)) -> Option<(f32, f32)> {
-    let (iw, ih) = (w? as f32, h? as f32);
-    let tall = iw > 0.0 && ih > iw * 1.5;
-    let max = if tall {
-        (max.0, (max.1 * 1.75).min(720.0).max(max.1))
-    } else {
-        max
-    };
-    fit_size(w, h, max)
-}
-
-/// Discordのメディアプロキシで縮小版を取る（GIFはアニメを残すため原寸）
-pub fn resized(proxy: Option<&str>, url: &str, size: (f32, f32)) -> String {
-    if url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .ends_with(".gif")
-    {
-        return url.to_owned();
-    }
-    let base = proxy.unwrap_or(url);
-    let path = base.split(['?', '#']).next().unwrap_or("").to_lowercase();
-    if base.contains("media.discordapp.net") && !path.ends_with(".gif") {
-        let sep = if base.contains('?') { '&' } else { '?' };
-        let ppp = 2.0; // 高DPI用に倍で取る
-                       // WebP は animated=true を付けないとプロキシが1枚目だけにしてしまう
-        let anim = if path.ends_with(".webp") {
-            "&animated=true"
-        } else {
-            ""
-        };
-        format!(
-            "{base}{sep}width={}&height={}{anim}",
-            (size.0 * ppp) as u32,
-            (size.1 * ppp) as u32
-        )
-    } else {
-        base.to_string()
-    }
-}
-
-/// スタンプ（Lottie・APNG・GIF をデコードしたもの。アニメは gpui が進める）
-pub enum StickerState {
-    Loading,
-    Ready(Arc<RenderImage>),
-    Failed,
-}
-
-impl Drop for StickerState {
-    fn drop(&mut self) {
-        if let Self::Ready(image) = self {
-            images::release(image.clone());
-        }
-    }
-}
-
-pub fn embed_big_media(e: &Embed) -> Option<&model::EmbedMedia> {
-    e.image.as_ref().or_else(|| {
-        if e.kind.as_deref() == Some("video") || e.video.is_some() {
-            e.thumbnail.as_ref()
-        } else {
-            None
-        }
-    })
-}
-
-pub enum Seg<'a> {
-    Text(&'a str),
-    Emoji {
-        name: &'a str,
-        id: &'a str,
-        animated: bool,
-    },
-}
-
-/// 本文を文字列とカスタム絵文字 `<:名前:id>` / `<a:名前:id>` に分ける
-pub fn split_emoji(s: &str) -> Vec<Seg<'_>> {
-    let mut out = Vec::new();
-    let mut rest = s;
-    let mut text_start = 0usize;
-    let mut pos = 0usize;
-    while let Some(i) = rest.find('<') {
-        let at = pos + i;
-        let tail = &s[at..];
-        if let Some((len, seg)) = parse_emoji(tail) {
-            if text_start < at {
-                out.push(Seg::Text(&s[text_start..at]));
-            }
-            out.push(seg);
-            pos = at + len;
-            text_start = pos;
-        } else {
-            pos = at + 1;
-        }
-        rest = &s[pos..];
-    }
-    if text_start < s.len() {
-        out.push(Seg::Text(&s[text_start..]));
-    }
-    out
-}
-
-pub fn parse_emoji(t: &str) -> Option<(usize, Seg<'_>)> {
-    let end = t.find('>')?;
-    let inner = &t[1..end];
-    let (animated, inner) = match inner.strip_prefix("a:") {
-        Some(r) => (true, r),
-        None => (false, inner.strip_prefix(':')?),
-    };
-    let (name, id) = inner.split_once(':')?;
-    let ok_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
-    let ok_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
-    (ok_name && ok_id).then_some((end + 1, Seg::Emoji { name, id, animated }))
-}
-
-pub fn emoji_url(id: &str, animated: bool) -> String {
-    // GIFは末尾が .gif でないとアニメ再生されないので、サイズ指定を付けない
-    if animated {
-        format!("https://cdn.discordapp.com/emojis/{id}.gif")
-    } else {
-        format!("https://cdn.discordapp.com/emojis/{id}.png?size=64")
-    }
-}
-
-/// 本文の <#id>・<@id>・<@!id>・<@&id> を本家と同じく「#チャンネル名」「@名前」「@ロール名」にする（ID のまま見せない）
-pub fn resolve_mentions<'a>(
-    content: &'a str,
-    m: &Message,
-    channels: &HashMap<String, Vec<Channel>>,
-    roles: &[Role],
-) -> std::borrow::Cow<'a, str> {
-    if !content.contains("<#") && !content.contains("<@") {
-        return std::borrow::Cow::Borrowed(content);
-    }
-    let mut out = String::with_capacity(content.len());
-    let mut rest = content;
-    while let Some(i) = rest.find('<') {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let end = tail.find('>');
-        let token = end.map(|e| &tail[1..e]);
-        let name = token.and_then(|t| {
-            let (kind, id) = if let Some(id) = t.strip_prefix("@&") {
-                ('&', id)
-            } else if let Some(id) = t.strip_prefix("@!") {
-                ('@', id)
-            } else if let Some(id) = t.strip_prefix('@') {
-                ('@', id)
-            } else {
-                let id = t.strip_prefix('#')?;
-                ('#', id)
-            };
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            Some(match kind {
-                '#' => format!(
-                    "#{}",
-                    // ほとんどは同じサーバーのチャンネルなので、そこを先に見る（全サーバーの全チャンネルを毎回なめない）
-                    m.guild_id
-                        .as_ref()
-                        .and_then(|g| channels.get(g))
-                        .and_then(|l| l.iter().find(|c| c.id == id))
-                        .or_else(|| channels.values().flatten().find(|c| c.id == id))
-                        .and_then(|c| c.name.clone())
-                        .unwrap_or_else(
-                            || tr!("不明なチャンネル", "Unknown channel", "未知频道").into()
-                        )
-                ),
-                '&' => format!(
-                    "@{}",
-                    roles.iter().find(|r| r.id == id).map_or(
-                        tr!("不明なロール", "Unknown role", "未知身份组"),
-                        |r| r.name.as_str()
-                    )
-                ),
-                _ => format!(
-                    "@{}",
-                    m.mentions.iter().find(|u| u.id == id).map_or(
-                        tr!("不明なユーザー", "Unknown user", "未知用户"),
-                        |u| u.display()
-                    )
-                ),
-            })
-        });
-        match (name, end) {
-            (Some(name), Some(e)) => {
-                out.push_str(&name);
-                rest = &tail[e + 1..];
-            }
-            _ => {
-                out.push('<');
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    std::borrow::Cow::Owned(out)
-}
-
-/// 本文中の http(s) URL の位置（バイト範囲）。末尾の句読点や対応しない ) は含めない
-pub fn find_links(s: &str) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(i) = s[from..].find("http").map(|i| from + i) {
-        let t = &s[i..];
-        let boundary = i == 0
-            || !s[..i]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric());
-        if !boundary || !(t.starts_with("https://") || t.starts_with("http://")) {
-            from = i + 4;
-            continue;
-        }
-        let mut end = t
-            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
-            .unwrap_or(t.len());
-        // 括弧の数は一度だけ数え、末尾を削るたびに差し引く
-        let mut opens = t[..end].matches('(').count();
-        let mut closes = t[..end].matches(')').count();
-        while let Some(c) = t[..end].chars().next_back() {
-            let unbalanced = c == ')' && opens < closes;
-            if matches!(
-                c,
-                '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '*' | '_' | '~' | '|'
-            ) || unbalanced
-            {
-                end -= c.len_utf8();
-                match c {
-                    ')' => closes -= 1,
-                    '(' => opens -= 1,
-                    _ => {}
-                }
-            } else {
-                break;
-            }
-        }
-        if end > t.find("://").unwrap() + 3 {
-            out.push(i..i + end);
-        }
-        from = i + end.max(4);
-    }
-    out
-}
-
 pub const MEMBER_ROW_H: f32 = 42.0;
 pub const MEMBER_HEAD_H: f32 = 40.0;
 
@@ -1218,6 +367,8 @@ pub const HISTORY_TRIGGER_ROWS: usize = 20;
 pub const HISTORY_HEAD_H: f32 = 72.0;
 /// 表示中のチャンネルで遡って持てるメッセージ数の上限
 pub const MAX_HISTORY: usize = 5000;
+/// ロールだけ取れなかったサーバーを取り直す間隔
+const ROLES_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// 1チャンネルで保持するメッセージ数の上限
 pub const MAX_MSGS: usize = 1000;
 /// メッセージを保持しておくチャンネル数の上限
@@ -1389,71 +540,6 @@ pub struct PollDraft {
     pub error: Option<String>,
 }
 
-/// 既読として送った位置
-#[derive(Clone, Debug, PartialEq)]
-pub struct Acked {
-    pub message_id: String,
-    pub succeeded: bool,
-}
-
-/// 開いたときに隠した未読の印（unread の値, mention_counts の値）
-pub type HiddenReadMarks = (Option<Option<String>>, Option<(Option<String>, u32)>);
-
-/// Channel read markers, acknowledgements and retry state.
-#[derive(Default)]
-pub struct ReadState {
-    /// 未読チャンネルと所属サーバー（DM は None）
-    pub unread: HashMap<String, Option<String>>,
-    /// 最後に既読を送ったメッセージと成功状態
-    pub acked: HashMap<String, Acked>,
-    /// 開いたときに隠した印。既読失敗時は復元する
-    pub hidden_read_marks: HashMap<String, HiddenReadMarks>,
-    /// API エラー後の再試行時刻
-    pub ack_retry_at: HashMap<String, std::time::Instant>,
-    /// 既読通知の送信間隔を制限するための時刻
-    pub last_ack: Option<std::time::Instant>,
-    /// チャンネルごとのメンション数と所属サーバー
-    pub mention_counts: HashMap<String, (Option<String>, u32)>,
-    /// 公式クライアントから取得した既読位置
-    pub channel_read_rank: HashMap<String, (u64, u64)>,
-}
-
-impl ReadState {
-    /// 開いたチャンネルの未読とメンションの印を先に消す。既読通知が失敗したら restore_read_marks で戻す。
-    /// フォーラムやボイス、過去を表示中のチャンネルなど、すぐには既読通知を送れない場合も印は消える
-    fn hide_read_marks(&mut self, channel_id: &str) {
-        let unread = self.unread.remove(channel_id);
-        let mention = self.mention_counts.remove(channel_id);
-        if unread.is_none() && mention.is_none() {
-            return;
-        }
-        let e = self
-            .hidden_read_marks
-            .entry(channel_id.to_string())
-            .or_default();
-        if e.0.is_none() {
-            e.0 = unread;
-        }
-        if e.1.is_none() {
-            e.1 = mention;
-        }
-    }
-
-    fn restore_read_marks(&mut self, channel_id: &str) {
-        let Some((unread, mention)) = self.hidden_read_marks.remove(channel_id) else {
-            return;
-        };
-        if let Some(u) = unread {
-            self.unread.entry(channel_id.to_string()).or_insert(u);
-        }
-        if let Some(m) = mention {
-            self.mention_counts
-                .entry(channel_id.to_string())
-                .or_insert(m);
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct App {
     pub read_state: ReadState,
@@ -1506,8 +592,15 @@ pub struct App {
     pub show_members_narrow: bool,
     pub compact_sidebar_closed: bool,
     pub messages: HashMap<String, Vec<Message>>,
-    /// messages のどこかが変わるたびに進む番号（描画側はこれが同じなら行の目印を作り直さない）
+    /// messages のどこかが変わるたびに進む番号（描画側はこれが同じなら行の目印を作り直さない）。
+    /// チャンネルが分かる変更は msg_revs だけを進め、ほかのチャンネルの行を作り直させない
     pub msg_rev: u64,
+    /// チャンネルごとの変更の番号（channel_rev で msg_rev と合わせて見る）
+    pub msg_revs: HashMap<String, u64>,
+    /// ロールだけ取れなかったサーバーを、次に取り直してよい時刻
+    pub roles_retry_at: HashMap<String, std::time::Instant>,
+    /// チャンネル一覧を読み込み中のサーバーに届いたチャンネルの変更（種類, 中身）
+    pub channel_events_while_loading: HashMap<String, Vec<(String, serde_json::Value)>>,
     /// チャンネルごとの過去ログ読み足しの状態
     pub history: HashMap<String, History>,
     /// 見る権限がなかったチャンネル（開くと 403）
@@ -1781,6 +874,25 @@ impl App {
         self.msg_rev = MSG_REV.fetch_add(1, Relaxed) + 1;
     }
 
+    /// そのチャンネルの messages だけを変えたら呼ぶ
+    pub fn bump_channel(&mut self, channel_id: &str) {
+        let rev = MSG_REV.fetch_add(1, Relaxed) + 1;
+        match self.msg_revs.get_mut(channel_id) {
+            Some(r) => *r = rev,
+            None => {
+                self.msg_revs.insert(channel_id.to_owned(), rev);
+            }
+        }
+    }
+
+    /// チャンネルの一覧の版。全体の変更とそのチャンネルの変更のどちらかで変わる
+    pub fn channel_rev(&self, channel_id: &str) -> (u64, u64) {
+        (
+            self.msg_rev,
+            self.msg_revs.get(channel_id).copied().unwrap_or(0),
+        )
+    }
+
     /// profile = このアカウントのプロファイル（None は既定）。分割表示では画面ごとに違う
     pub fn new(waker: Waker, profile: Option<String>) -> Self {
         let settings = load_settings(profile.as_deref());
@@ -1927,6 +1039,7 @@ impl App {
             }
         }
         self.cache_dirty = false;
+        cache::prune_images_if_due();
         if self.settings_dirty {
             self.save_settings();
         }
@@ -1948,8 +1061,9 @@ impl App {
         }
         let profile = self.profile.clone();
         let generation = cache::generation(profile.as_deref());
+        let seq = cache::next_write_seq();
         let write = move || {
-            if let Err(e) = cache::write_if_current(profile.as_deref(), &bytes, generation) {
+            if let Err(e) = cache::write_if_current(profile.as_deref(), &bytes, generation, seq) {
                 eprintln!("起動用の控えを保存できませんでした: {e}");
             }
         };
@@ -1974,13 +1088,29 @@ impl App {
         }
     }
 
+    /// サーバーのチャンネル一覧を頼む。届くまでに来たチャンネルの変更は覚えておき、一覧を置き換えたあとに当て直す
+    pub(crate) fn request_guild_channels(&mut self, gid: String) {
+        self.channel_events_while_loading
+            .entry(gid.clone())
+            .or_default();
+        self.send(Cmd::LoadGuildChannels(gid));
+    }
+
     /// サーバーのチャンネル一覧・ロールがまだない（または控えのまま）なら取りに行く
     pub fn ensure_guild_channels(&mut self, gid: &str) {
-        if !self.channels.contains_key(gid)
-            || !self.roles.contains_key(gid)
-            || self.stale_guilds.contains(gid)
-        {
-            self.send(Cmd::LoadGuildChannels(gid.to_string()));
+        if !self.channels.contains_key(gid) || self.stale_guilds.contains(gid) {
+            self.roles_retry_at.remove(gid);
+            self.request_guild_channels(gid.to_string());
+        } else if !self.roles.contains_key(gid) {
+            // ロールだけ取れない（403 など）サーバーで、選ぶ・右クリックするたびに 3 本まとめて
+            // 取り直してエラーを出し続けないよう、間を空ける
+            let now = std::time::Instant::now();
+            if self.roles_retry_at.get(gid).is_some_and(|t| now < *t) {
+                return;
+            }
+            self.roles_retry_at
+                .insert(gid.to_string(), now + ROLES_RETRY_INTERVAL);
+            self.request_guild_channels(gid.to_string());
         }
     }
 
@@ -2577,17 +1707,15 @@ impl App {
             }
         }
         for e in events {
-            if matches!(
-                e,
-                Event::ComposeResult { .. }
-                    | Event::Messages(..)
-                    | Event::NoAccess(..)
-                    | Event::OlderMessages { .. }
-                    | Event::MessageCreate(..)
-                    | Event::MessageUpdate { .. }
-                    | Event::MessageDelete { .. }
-            ) {
-                self.bump_msgs();
+            match &e {
+                Event::ComposeResult { channel_id, .. }
+                | Event::Messages(channel_id, _)
+                | Event::NoAccess(channel_id)
+                | Event::OlderMessages { channel_id, .. }
+                | Event::MessageUpdate { channel_id, .. }
+                | Event::MessageDelete { channel_id, .. } => self.bump_channel(channel_id),
+                Event::MessageCreate(m) => self.bump_channel(&m.channel_id),
+                _ => {}
             }
             match e {
                 Event::Api { id, call, result } => self.on_api_result(id, call, result),
@@ -2955,8 +2083,34 @@ impl App {
                     // 表示順（テキスト→ボイス、position順）に一度だけ並べておく
                     c.sort_by_key(|c| (c.is_voice(), c.position));
                     self.stale_guilds.remove(&gid);
+                    // 最新のメッセージ ID は、手元で知っている新しい方を残す（応答が新着より古いことがある）
+                    if let Some(old) = self.channels.get(&gid) {
+                        let known: HashMap<&str, &str> = old
+                            .iter()
+                            .filter_map(|c| Some((c.id.as_str(), c.last_message_id.as_deref()?)))
+                            .collect();
+                        for ch in &mut c {
+                            if let Some(k) = known.get(ch.id.as_str()) {
+                                if ch
+                                    .last_message_id
+                                    .as_deref()
+                                    .is_none_or(|n| crate::message_log::snowflake_cmp(n, k).is_lt())
+                                {
+                                    ch.last_message_id = Some((*k).to_owned());
+                                }
+                            }
+                        }
+                    }
                     self.channels.insert(gid.clone(), c);
                     self.names_ver = self.names_ver.wrapping_add(1);
+                    // 読み込み中に届いた作成・更新・削除を当て直す（応答より新しい変更を失わない）
+                    for (t, d) in self
+                        .channel_events_while_loading
+                        .remove(&gid)
+                        .unwrap_or_default()
+                    {
+                        self.on_guild_channel_event(&t, &d);
+                    }
                     // チャンネル一覧が届く前にサーバーを選んでいたら、ここで最後に開いたチャンネルを開く
                     if self.sel_guild.as_deref() == Some(gid.as_str()) && self.sel_channel.is_none()
                     {
@@ -3161,6 +2315,15 @@ impl App {
                         continue;
                     };
                     list.splice(0..0, older);
+                    // 遡りすぎて上限を超えたら、新しい側を落として「最新とつながっていない」一覧にする。
+                    // 古い側を残すので、読んでいる行は消えない（新着は detached_new に溜まる）
+                    if list.len() > MAX_HISTORY {
+                        let dropped = list.split_off(MAX_HISTORY);
+                        sticker_cache_dirty |= dropped.iter().any(|m| !m.sticker_items.is_empty());
+                        if let Some(h) = self.history.get_mut(&channel_id) {
+                            h.newer = true;
+                        }
+                    }
                     if self.plugins.logger_enabled() {
                         for x in list.iter().take(net::HISTORY_PAGE) {
                             self.message_log.remember(x);
@@ -3184,7 +2347,11 @@ impl App {
                         // 自分が（別の端末からでも）書いたチャンネルは、そこまで読んだことになる
                         self.read_state.unread.remove(&m.channel_id);
                         self.read_state.mention_counts.remove(&m.channel_id);
-                    } else if self.sel_channel.as_deref() != Some(&m.channel_id) {
+                    } else if !self.window_focused
+                        || self.sel_channel.as_deref() != Some(&m.channel_id)
+                    {
+                        // 開いているチャンネルでも、見ていない（ウィンドウが裏）なら未読。
+                        // 戻ってきたら sync_read_state が既読を送って消す
                         self.read_state
                             .unread
                             .insert(m.channel_id.clone(), m.guild_id.clone());
@@ -4341,7 +3508,7 @@ impl App {
             .and_then(|l| l.iter_mut().find(|m| m.id == message_id))
         {
             if model::apply_reaction(&mut m.reactions, op) {
-                self.bump_msgs();
+                self.bump_channel(channel_id);
             }
         }
     }
@@ -4416,6 +3583,12 @@ impl App {
     /// 削除を受け取ったとき。MessageLogger が記録したら一覧に削除済みとして残し、そうでなければ消す。
     /// 消したメッセージにスタンプがあれば true（スタンプの画像を手放すため）
     fn on_message_delete(&mut self, channel_id: &str, id: &str) -> bool {
+        let stickers = self.remove_deleted_message(channel_id, id);
+        self.forget_deleted_last_message(channel_id, id);
+        stickers
+    }
+
+    fn remove_deleted_message(&mut self, channel_id: &str, id: &str) -> bool {
         self.record_message_change(channel_id, MessageChange::Delete(id.to_string()));
         let old = self
             .messages
@@ -4489,14 +3662,19 @@ impl App {
                             .is_some_and(|roles| roles.iter().any(|r| r == id))
                 });
                 self.names_ver = self.names_ver.wrapping_add(1);
+                // 消えたロールは自分のロールからも外す（残すと権限の計算が古い値に戻る）。
+                // ロール一覧をまだ読んでいないサーバーでも外す
+                if t == "GUILD_ROLE_DELETE" {
+                    if let (Some(id), Some(mine)) =
+                        (d["role_id"].as_str(), self.my_roles.get_mut(guild_id))
+                    {
+                        mine.retain(|r| r != id);
+                    }
+                }
                 if let Some(roles) = self.roles.get_mut(guild_id) {
                     if t == "GUILD_ROLE_DELETE" {
                         if let Some(id) = d["role_id"].as_str() {
                             roles.retain(|role| role.id != id);
-                            // 消えたロールは自分のロールからも外す（残すと権限の計算が古い値に戻る）
-                            if let Some(mine) = self.my_roles.get_mut(guild_id) {
-                                mine.retain(|r| r != id);
-                            }
                         }
                     } else if let Ok(role) = serde_json::from_value::<Role>(d["role"].clone()) {
                         if let Some(old) = roles.iter_mut().find(|old| old.id == role.id) {
@@ -4510,7 +3688,7 @@ impl App {
                 // メンバー一覧の名前の色を塗り直す
                 self.member_ver += 1;
                 if affects_me && self.channels.contains_key(guild_id) {
-                    self.send(Cmd::LoadGuildChannels(guild_id.to_owned()));
+                    self.request_guild_channels(guild_id.to_owned());
                 }
             }
             return;
@@ -4654,7 +3832,7 @@ impl App {
                 for id in ids {
                     stickers |= self.on_message_delete(&cid, &id);
                 }
-                self.bump_msgs();
+                self.bump_channel(&cid);
                 if stickers {
                     self.prune_stickers();
                 }
@@ -4776,7 +3954,7 @@ impl App {
                             .collect();
                         self.my_roles.insert(gid.to_string(), roles);
                         if self.channels.contains_key(gid) {
-                            self.send(Cmd::LoadGuildChannels(gid.to_owned()));
+                            self.request_guild_channels(gid.to_owned());
                         }
                     }
                 }
@@ -4995,6 +4173,22 @@ impl App {
         if self.sel_guild.as_deref() == Some(gid) {
             self.leave_channel();
         }
+        // そのサーバーのチャンネル・スレッドの読み込んだメッセージや既読の記録も捨てる
+        let channel_ids: Vec<String> = self
+            .channels
+            .get(gid)
+            .into_iter()
+            .chain(self.threads.get(gid))
+            .flatten()
+            .map(|c| c.id.clone())
+            .collect();
+        for id in &channel_ids {
+            self.unload_channel(id);
+            self.read_state.hidden_read_marks.remove(id);
+            self.read_state.channel_read_rank.remove(id);
+        }
+        self.channel_events_while_loading.remove(gid);
+        self.roles_retry_at.remove(gid);
         self.channels.remove(gid);
         if let Some(threads) = self.threads.remove(gid) {
             for thread in threads {
@@ -5051,6 +4245,10 @@ impl App {
             })
             .map(|(id, _)| id.as_str())
             .collect();
+        // オンライン・オフラインが変わった人がいなければ、メンバー全員をなめない
+        if flipped.is_empty() {
+            return false;
+        }
         members.iter().any(|m| {
             m.user
                 .as_ref()
@@ -5162,15 +4360,16 @@ impl App {
             self.notify_dm(m);
             return;
         };
-        let set = self.guild_settings.get(gid).cloned().unwrap_or_default();
-        if set.muted_channels.contains(&m.channel_id) || self.message_channel_muted(gid, m) {
+        let muted = self
+            .guild_settings
+            .get(gid)
+            .is_some_and(|s| s.is_muted() || s.channel_muted(&m.channel_id));
+        if muted || self.message_channel_muted(gid, m) {
             return;
         }
-        let wanted = match set.notifications {
-            _ if set.muted => false,
+        let wanted = match self.notification_level(gid, &m.channel_id) {
             2 => false,
             0 => true,
-            // 1 = @メンションのみ、3 = サーバーの既定（多くのサーバーはメンションのみ）
             _ => mentioned,
         };
         if !wanted {
@@ -5208,8 +4407,10 @@ impl App {
             _ => author,
         };
         let roles = self.roles.get(gid).map(Vec::as_slice).unwrap_or_default();
-        let mut body =
-            crate::notify::excerpt(&resolve_mentions(&m.content, m, &self.channels, roles), 200);
+        let mut body = crate::notify::excerpt(
+            &resolve_mentions(&m.content, m, &self.channels, &self.threads, roles),
+            200,
+        );
         if body.is_empty() {
             body = if m.is_call() {
                 tr!("通話を開始しました", "Started a call", "发起了通话").into()
@@ -5233,13 +4434,6 @@ impl App {
             self.notify_clicked.clone(),
             self.waker.clone(),
         );
-    }
-
-    /// DM 全体、またはその DM がミュートされているか
-    fn dm_muted(&self, channel_id: &str) -> bool {
-        self.guild_settings
-            .get(DM_SETTINGS_KEY)
-            .is_some_and(|s| s.muted || s.muted_channels.contains(channel_id))
     }
 
     /// DM の新着をデスクトップ通知に出す（DM 全体・その DM がミュートなら出さない）
@@ -5306,6 +4500,8 @@ impl App {
         let mut body = serde_json::Map::new();
         if let Some(m) = muted {
             s.muted = m;
+            // ここで付けるミュートは期限なし
+            s.mute_end = None;
             body.insert("muted".into(), m.into());
             if m {
                 body.insert(
@@ -5668,26 +4864,42 @@ impl App {
             let Some(old) = self.loaded_channels.pop_front() else {
                 break;
             };
-            self.messages.remove(&old);
-            self.bump_msgs();
-            self.history.remove(&old);
-            self.stale_channels.remove(&old);
-            self.no_access.remove(&old);
-            self.message_errors.remove(&old);
-            self.read_state.acked.remove(&old);
-            self.read_state.ack_retry_at.remove(&old);
+            self.drop_channel_state(&old);
             evicted = true;
-            // そのチャンネルでしか使っていない画像は、デコード済みの画像・テクスチャごと解放する
-            if let Some(uris) = self.channel_images.remove(&old) {
-                for uri in uris {
-                    if !self.channel_images.values().any(|s| s.contains(&uri)) {
-                        images::unhold(&uri);
-                    }
-                }
-            }
         }
         if evicted {
             self.prune_stickers();
+        }
+    }
+
+    /// 読み込んだチャンネルを捨てる（消えたスレッド・抜けたサーバーのチャンネル）
+    pub(crate) fn unload_channel(&mut self, id: &str) {
+        let Some(i) = self.loaded_channels.iter().position(|c| c == id) else {
+            return;
+        };
+        self.loaded_channels.remove(i);
+        self.drop_channel_state(id);
+        self.prune_stickers();
+    }
+
+    /// チャンネルのメッセージ・読み込みの状態・画像を捨てる
+    fn drop_channel_state(&mut self, old: &str) {
+        self.messages.remove(old);
+        self.bump_msgs();
+        self.msg_revs.remove(old);
+        self.history.remove(old);
+        self.stale_channels.remove(old);
+        self.no_access.remove(old);
+        self.message_errors.remove(old);
+        self.read_state.acked.remove(old);
+        self.read_state.ack_retry_at.remove(old);
+        // そのチャンネルでしか使っていない画像は、デコード済みの画像・テクスチャごと解放する
+        if let Some(uris) = self.channel_images.remove(old) {
+            for uri in uris {
+                if !self.channel_images.values().any(|s| s.contains(&uri)) {
+                    images::unhold(&uri);
+                }
+            }
         }
     }
 
@@ -5707,15 +4919,6 @@ impl App {
             None => self.dms.iter().find(|c| c.id == id),
             Some(g) => self.find_guild_channel(g, id),
         }
-    }
-
-    /// 未読チャンネルを持つサーバー（DM は None）。サーバーごとに未読全体をなめないよう1回で集める
-    pub fn unread_guilds(&self) -> HashSet<Option<&str>> {
-        self.read_state
-            .unread
-            .values()
-            .map(|g| g.as_deref())
-            .collect()
     }
 
     /// 開いているテキストチャンネルのメンバー一覧を、見えている範囲だけ購読する（公式と同じく全員は取らない）。
@@ -5942,29 +5145,14 @@ impl App {
         }
     }
 
-    /// チャンネル（か、それを入れたカテゴリ）をミュートしているか
     /// 新着の届いたチャンネルがミュートか。スレッドは親チャンネルとそのカテゴリーも見る
     fn message_channel_muted(&self, guild_id: &str, m: &Message) -> bool {
-        let Some(channel) = self.find_guild_channel(guild_id, &m.channel_id) else {
-            return false;
-        };
-        if self.is_channel_muted(guild_id, channel) {
-            return true;
-        }
-        channel.is_thread()
-            && channel
-                .parent_id
-                .as_deref()
-                .and_then(|p| self.find_guild_channel(guild_id, p))
-                .is_some_and(|parent| self.is_channel_muted(guild_id, parent))
+        self.channel_muted_by_parent(guild_id, &m.channel_id)
     }
 
     pub fn is_channel_muted(&self, guild_id: &str, c: &Channel) -> bool {
         self.guild_settings.get(guild_id).is_some_and(|s| {
-            s.muted_channels.contains(&c.id)
-                || c.parent_id
-                    .as_ref()
-                    .is_some_and(|p| s.muted_channels.contains(p))
+            s.channel_muted(&c.id) || c.parent_id.as_ref().is_some_and(|p| s.channel_muted(p))
         })
     }
 
@@ -6153,6 +5341,8 @@ impl App {
         if changed {
             v.restart.store(true, Relaxed);
         }
+        // 通知音なども通話と同じ出力先で鳴らす
+        crate::sound::set_output_device(s.output_device.clone());
     }
 
     pub fn voice_changed(&mut self) {
@@ -6440,8 +5630,21 @@ impl App {
         for action in actions {
             match action {
                 Action::Notify(..) if notified >= MAX_NOTIFY => {}
-                Action::Send(channel_id, content) => {
+                Action::Send(channel_id, content, automatic) => {
                     if !model::is_snowflake(&channel_id) {
+                        continue;
+                    }
+                    // 受信やタイマーから送る自動送信は、いま開いているチャンネルにだけ許す。
+                    // どこへでも送れると、悪意のあるプラグインが受け取った DM などを別のチャンネルへ流せる
+                    if automatic && self.sel_channel.as_deref() != Some(channel_id.as_str()) {
+                        self.set_compose_notice(
+                            tr!(
+                            "プラグインの自動送信を止めました（開いていないチャンネルあて）",
+                            "Blocked a plugin's automatic message (to a channel that isn't open)",
+                            "已阻止插件的自动发送（目标频道未打开）"
+                        )
+                            .to_string(),
+                        );
                         continue;
                     }
                     // 手で送るときと同じく before_send で止められるようにする（HoldYourTongue など）
@@ -6700,6 +5903,12 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+mod config;
+pub use config::*;
+mod format;
+pub use format::*;
+mod read_state;
+pub use read_state::*;
 mod role_admin;
 pub use role_admin::RoleAdmin;
 mod channel_permissions;
@@ -6752,63 +5961,6 @@ const PRESENCE_MAX: usize = 50_000;
 
 /// guild_settings のうち DM 用の設定（user_guild_settings で guild_id が null の分）を置くキー
 pub const DM_SETTINGS_KEY: &str = "";
-
-/// サーバーごとの自分の通知設定
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GuildSettings {
-    pub muted: bool,
-    /// 0 = すべてのメッセージ、1 = @メンションのみ、2 = なし、3 = サーバーの既定
-    pub notifications: u8,
-    /// ミュートしているチャンネル・カテゴリ（channel_overrides から。期限切れは除く）
-    pub muted_channels: HashSet<String>,
-    /// @everyone / @here を通知しない
-    pub suppress_everyone: bool,
-    /// ロールへのメンションを通知しない
-    pub suppress_roles: bool,
-}
-
-/// mute_config の期限を過ぎていれば、ミュートは解けている
-fn mute_active(v: &serde_json::Value) -> bool {
-    v["muted"].as_bool().unwrap_or(false)
-        && !v["mute_config"]["end_time"]
-            .as_str()
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .is_some_and(|end| end < chrono::Utc::now())
-}
-
-impl GuildSettings {
-    /// user_guild_settings の1件から（サーバーID, 設定）。DM の分（guild_id が null）は DM_SETTINGS_KEY で返す
-    pub fn parse(v: &serde_json::Value) -> Option<(String, GuildSettings)> {
-        // キーそのものが無い（空の応答など）ときは設定として扱わない。null だけが DM の分
-        let gid = match v.get("guild_id")? {
-            serde_json::Value::Null => DM_SETTINGS_KEY.to_string(),
-            g => g.as_str()?.to_string(),
-        };
-        let muted = mute_active(v);
-        let notifications = v["message_notifications"].as_u64().unwrap_or(3).min(3) as u8;
-        // 配列のことも、チャンネル ID をキーにしたオブジェクトのこともある
-        let overrides = &v["channel_overrides"];
-        let muted_channels = overrides
-            .as_array()
-            .map(|a| a.iter().collect::<Vec<_>>())
-            .or_else(|| overrides.as_object().map(|o| o.values().collect()))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|o| mute_active(o))
-            .filter_map(|o| o["channel_id"].as_str().map(String::from))
-            .collect();
-        Some((
-            gid,
-            GuildSettings {
-                muted,
-                notifications,
-                muted_channels,
-                suppress_everyone: v["suppress_everyone"].as_bool().unwrap_or(false),
-                suppress_roles: v["suppress_roles"].as_bool().unwrap_or(false),
-            },
-        ))
-    }
-}
 
 #[cfg(test)]
 mod settings_recovery_tests {

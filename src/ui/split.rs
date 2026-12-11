@@ -21,6 +21,7 @@ fn vertical_split(width: f32, zoom: f32) -> bool {
 pub struct Shell {
     /// 左（ウィンドウを開いたときのプロファイル）と、分割していれば右
     panes: Vec<Entity<Root>>,
+    /// panes と同じ順の購読（区画を閉じたら一緒に外す）
     _subs: Vec<Subscription>,
     vertical: Rc<Cell<bool>>,
 }
@@ -157,6 +158,8 @@ impl Shell {
             r.app.send(crate::net::Cmd::LeaveVoice);
         });
         drop(pane);
+        // 閉じた区画の購読も外す（_subs は panes と同じ順に1つずつ）
+        self._subs.truncate(self.panes.len());
         self.sync_others(cx);
         if remember {
             let left = self.left_profile(cx);
@@ -195,7 +198,7 @@ impl Shell {
             .me
             .as_ref()
             .map(|u| u.display().to_string())
-            .or_else(|| profile::account_name(pane.app.profile.as_deref()))
+            .or_else(|| profile::account_name_cached(pane.app.profile.as_deref()))
             .unwrap_or_else(|| tr!("未ログイン", "Not logged in", "未登录").into());
         let label = format!("{name} · {}", profile::label(pane.app.profile.as_deref()));
         let active = pane.focus.contains_focused(window, cx);

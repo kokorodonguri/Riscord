@@ -16,6 +16,11 @@ use vello_cpu::{Pixmap, RenderContext, Resources};
 const MAX_PX: u32 = 200;
 const MAX_FRAMES: usize = 120;
 const LOTTIE_FPS: f64 = 30.0;
+/// Lottie の上限。Discord のスタンプは 512KB までなので十分に大きく取り、
+/// 計算量の大きいもので描画用のスレッドを長く占有しないよう、要素数と描く時間も抑える
+const LOTTIE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const LOTTIE_MAX_LAYERS: usize = 2_000;
+const LOTTIE_RENDER_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub const LOTTIE: u8 = 3;
 pub const GIF: u8 = 4;
@@ -153,7 +158,15 @@ impl RenderSink for Sink<'_> {
 }
 
 fn decode_lottie(bytes: &[u8]) -> Result<Frames> {
+    if bytes.len() > LOTTIE_MAX_BYTES {
+        bail!("lottie too large");
+    }
     let comp = Composition::from_slice(bytes)?;
+    let layers = comp.layers.len() + comp.assets.values().map(Vec::len).sum::<usize>();
+    if layers > LOTTIE_MAX_LAYERS {
+        bail!("lottie has too many layers");
+    }
+    let started = std::time::Instant::now();
     let (cw, ch) = (comp.width.max(1) as f64, comp.height.max(1) as f64);
     let scale = MAX_PX as f64 / cw.max(ch);
     let (w, h) = ((cw * scale).round() as u16, (ch * scale).round() as u16);
@@ -185,6 +198,10 @@ fn decode_lottie(bytes: &[u8]) -> Result<Frames> {
         ctx.render(&mut pm, &mut res);
         frames.push((pm.take_rgba8(vello_cpu::peniko::ImageAlphaType::Alpha), ms));
         f += step;
+        // 描くのに時間がかかりすぎるものは、そこまで描いたコマだけで終える
+        if started.elapsed() > LOTTIE_RENDER_BUDGET {
+            break;
+        }
     }
     if frames.is_empty() {
         bail!("{}", tr!("コマがありません", "No frames", "没有帧",));

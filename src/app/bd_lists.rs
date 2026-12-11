@@ -373,7 +373,7 @@ impl App {
             && self
                 .guild_settings
                 .get(guild_id)
-                .is_some_and(|s| s.muted_channels.contains(&category.id))
+                .is_some_and(|s| s.channel_muted(&category.id))
     }
 
     /// StartUpPage: 起動して一覧がそろったら一度だけ、決めた場所を開く

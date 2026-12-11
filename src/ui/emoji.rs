@@ -70,7 +70,8 @@ impl Root {
                         .child(img(i).size_full().object_fit(ObjectFit::Contain)),
                     _ => div().size(z(size)),
                 };
-                self.note_image(&url);
+                // ピッカーの絵はチャンネルの画像として覚えない（チャンネルを捨てたときに、
+                // ピッカーで見えている絵まで解放してしまう）。ふつうの控え（古いものから捨てる）に任せる
                 face
             }
             Pick::Unicode { ch, .. } => div()
@@ -288,7 +289,20 @@ impl Root {
         {
             return None;
         }
-        let hits = self.app.emoji_search(name, SUGGEST_MAX);
+        let key = (
+            name.to_string(),
+            self.app.emoji_rev,
+            self.app.sel_guild.clone(),
+            self.app.plugins.revision,
+        );
+        let hits = match &self.emoji_ac_cache {
+            Some((k, hits)) if *k == key => hits.clone(),
+            _ => {
+                let hits = self.app.emoji_search(name, SUGGEST_MAX);
+                self.emoji_ac_cache = Some((key, hits.clone()));
+                hits
+            }
+        };
         if hits.is_empty() {
             return None;
         }

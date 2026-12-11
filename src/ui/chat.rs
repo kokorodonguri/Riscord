@@ -172,7 +172,7 @@ impl Root {
                     ),
             );
         }
-        if !self.app.status.is_empty() && self.app.status != "接続済み" {
+        if !self.app.status.is_empty() && self.app.status != crate::net::STATUS_CONNECTED {
             // 失敗のお知らせは各言語とも「エラー」で始める
             let color = if ["エラー", "Error", "错误"]
                 .iter()
@@ -781,11 +781,10 @@ impl Root {
         }
         extras.push(HeaderExtra::Pins);
         extras.push(HeaderExtra::Reload);
-        let fixed =
-            usize::from(a.sel_guild.is_some() && matches!(c.kind, 0 | 2 | 4 | 5 | 13 | 15 | 16))
-                + if a.sel_guild.is_none() { 2 } else { 0 }
-                + 1
-                + usize::from(a.sel_guild.is_some() || has_dm_user);
+        let fixed = usize::from(a.sel_guild.is_some() && c.supports_overwrites())
+            + if a.sel_guild.is_none() { 2 } else { 0 }
+            + 1
+            + usize::from(a.sel_guild.is_some() || has_dm_user);
         let n_inline = header_fit(self.stage_width(), fixed, extras.len());
         let shown = |e: HeaderExtra| extras[..n_inline].contains(&e);
         self.header_more = extras[n_inline..].to_vec();
@@ -796,7 +795,7 @@ impl Root {
         if let Some(guild_id) = a
             .sel_guild
             .as_ref()
-            .filter(|_| matches!(c.kind, 0 | 2 | 4 | 5 | 13 | 15 | 16))
+            .filter(|_| c.supports_overwrites())
             .filter(|g| a.may_edit_channel_permissions(g, &c.id))
         {
             let guild_id = guild_id.clone();
@@ -1504,7 +1503,7 @@ impl Root {
         let stamp = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (
-                self.app.msg_rev,
+                self.app.channel_rev(&cid),
                 self.app.plugins.revision,
                 self.app.translator.version,
                 compact,

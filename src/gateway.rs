@@ -29,7 +29,18 @@ pub(crate) fn decode_frame_as<T: serde::de::DeserializeOwned>(
         },
         _ => return Ok(None),
     };
-    let parsed = serde_json::from_str(text).ok();
+    let parsed = match serde_json::from_str(text) {
+        Ok(frame) => Some(frame),
+        Err(e) => {
+            // 読めないフレームは seq も進まない。原因を追えるよう、長さと先頭だけ残す
+            let head: String = text.chars().take(120).collect();
+            eprintln!(
+                "gateway: frame parse failed ({e}), {} bytes: {head}",
+                text.len()
+            );
+            None
+        }
+    };
     if inflater.out.capacity() > crate::inflate::Inflater::KEEP {
         inflater.out = Vec::new();
     }
@@ -128,7 +139,7 @@ fn heavy<T>(big: bool, f: impl FnOnce() -> T) -> T {
     }
 }
 
-async fn send_timed(socket: &mut Socket, msg: Message) -> Result<()> {
+pub(crate) async fn send_timed(socket: &mut Socket, msg: Message) -> Result<()> {
     tokio::time::timeout(SEND_TIMEOUT, socket.send(msg))
         .await
         .context("Gateway send timed out")??;
@@ -239,7 +250,11 @@ pub(crate) async fn run_session(
                         let big = frame.d.as_deref().is_some_and(|d| d.get().len() > HEAVY_FRAME);
                         heavy(big, || dispatch(&frame));
                     }
-                    Opcode::Heartbeat => send_timed(&mut socket, Message::Text(serde_json::json!({"op":1,"d":session.seq}).to_string().into())).await?,
+                    Opcode::Heartbeat => {
+                        // 頼まれた分も 60 秒あたりの送信回数に入れる
+                        limit.record();
+                        send_timed(&mut socket, Message::Text(serde_json::json!({"op":1,"d":session.seq}).to_string().into())).await?
+                    }
                     Opcode::Reconnect => return Ok(SessionEnd::Resume),
                     Opcode::InvalidSession => return Ok(if frame.d.as_deref().is_some_and(|d| d.get().trim() == "true") { SessionEnd::Resume } else { SessionEnd::Reidentify }),
                     Opcode::HeartbeatAck => {

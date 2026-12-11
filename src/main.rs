@@ -36,13 +36,19 @@ mod voice;
 mod wake;
 
 fn main() {
+    // 表示言語は最初に決める（二重起動のお知らせも、選んだ言語で出す）
+    app::init_language();
     if !profile::acquire() {
+        let label = profile::label(profile::name());
         eprintln!(
-            "{} の Riscord はもう開いています",
-            profile::label(profile::name())
+            "{}",
+            tr!(
+                "{label} の Riscord はもう開いています",
+                "Riscord for {label} is already open",
+                "{label} 的 Riscord 已经打开",
+            )
         );
         return;
     }
-    app::init_language();
     ui::run();
 }

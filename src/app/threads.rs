@@ -96,10 +96,27 @@ pub fn thread_activity(c: &Channel) -> u64 {
 impl App {
     /// サーバーのスレッドを足す・置き換える
     pub fn upsert_thread(&mut self, guild_id: &str, t: Channel) {
+        self.put_thread(guild_id, t);
+        self.prune_archived_threads(guild_id);
+    }
+
+    /// 入れるだけ（アーカイブ済みの整理はしない。まとめて入れたあとに prune_archived_threads を1回呼ぶ）
+    fn put_thread(&mut self, guild_id: &str, t: Channel) {
         let list = self.threads.entry(guild_id.to_string()).or_default();
-        match list.iter_mut().find(|x| x.id == t.id) {
-            Some(x) => *x = t.clone(),
-            None => list.push(t.clone()),
+        // 名前が変わるとリンク <#id> の表示も変わる
+        let renamed = match list.iter_mut().find(|x| x.id == t.id) {
+            Some(x) => {
+                let renamed = x.name != t.name;
+                *x = t.clone();
+                renamed
+            }
+            None => {
+                list.push(t.clone());
+                true
+            }
+        };
+        if renamed {
+            self.names_ver = self.names_ver.wrapping_add(1);
         }
         for v in [self.forum.as_mut(), self.thread_panel.as_mut()]
             .into_iter()
@@ -109,6 +126,16 @@ impl App {
                 *x = t.clone();
                 v.rev += 1;
             }
+        }
+    }
+
+    /// 履歴検索などで見たアーカイブ済みスレッドを上限まで減らす
+    fn prune_archived_threads(&mut self, guild_id: &str) {
+        let Some(list) = self.threads.get(guild_id) else {
+            return;
+        };
+        if list.iter().filter(|c| c.archived()).count() <= MAX_CACHED_ARCHIVED_THREADS {
+            return;
         }
         // 履歴検索で見たアーカイブ済みスレッドは際限なく増やさない。
         // 開いている一覧や選択中のスレッドは current_channel から参照されるため残す。
@@ -141,6 +168,7 @@ impl App {
         if let Some(l) = self.threads.get_mut(guild_id) {
             l.retain(|t| t.id != id);
         }
+        self.names_ver = self.names_ver.wrapping_add(1);
         self.joined_threads.remove(id);
         for v in [self.forum.as_mut(), self.thread_panel.as_mut()]
             .into_iter()
@@ -176,8 +204,10 @@ impl App {
             if !t["member"].is_null() {
                 self.joined_threads.insert(c.id.clone());
             }
-            self.upsert_thread(guild_id, c);
+            self.put_thread(guild_id, c);
         }
+        // 1件ごとに整理すると、スレッドの多いサーバーで READY のたびに二乗の手間になる
+        self.prune_archived_threads(guild_id);
     }
 
     /// THREAD_* のゲートウェイイベント
@@ -233,16 +263,29 @@ impl App {
                         "子区已被删除"
                     ));
                 }
+                // 消えたスレッドの読み込んだメッセージは捨てる（開いていなかった場合も）
+                self.unload_channel(id);
             }
             "THREAD_LIST_SYNC" => {
                 // channel_ids があればその親の分だけ、無ければサーバー全体の一覧が届いた
                 let parents: Option<Vec<&str>> = d["channel_ids"]
                     .as_array()
                     .map(|a| a.iter().filter_map(|v| v.as_str()).collect());
+                // 届くのはアクティブなスレッドだけ。アーカイブ済みのものと、開いている・一覧に出している
+                // ものは残す（消すと current_channel が None になり、ヘッダーや権限の判定が壊れる）
+                let shown: HashSet<String> = [self.forum.as_ref(), self.thread_panel.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|v| v.items.iter().map(|c| c.id.clone()))
+                    .chain(self.sel_channel.clone())
+                    .collect();
                 if let Some(l) = self.threads.get_mut(&gid) {
-                    l.retain(|t| match &parents {
-                        Some(p) => !t.parent_id.as_deref().is_some_and(|x| p.contains(&x)),
-                        None => false,
+                    l.retain(|t| {
+                        let in_scope = match &parents {
+                            Some(p) => t.parent_id.as_deref().is_some_and(|x| p.contains(&x)),
+                            None => true,
+                        };
+                        !in_scope || t.archived() || shown.contains(&t.id)
                     });
                 }
                 self.load_guild_threads(&gid, &d["threads"]);
@@ -808,13 +851,16 @@ mod tests {
         // 一覧の同期で置き換わる
         tx.send(Event::Gateway { t: "THREAD_LIST_SYNC".into(), d: serde_json::json!({ "guild_id": "g", "channel_ids": ["c"], "threads": [thread("3", "c", false)], "members": [{ "id": "3", "user_id": "me" }] }) }).unwrap();
         app.poll();
+        // アーカイブ済みの 1 は残し、アクティブなものは届いた一覧に置き換わる
         assert_eq!(
             app.threads["g"]
                 .iter()
+                .filter(|t| !t.archived())
                 .map(|t| t.id.as_str())
                 .collect::<Vec<_>>(),
             ["3"]
         );
+        assert!(app.threads["g"].iter().any(|t| t.id == "1"));
         assert!(app.joined_threads.contains("3"));
         // 退出したら出さない
         tx.send(Event::Gateway {

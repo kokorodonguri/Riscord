@@ -108,7 +108,8 @@ impl Cipher {
 pub struct Packetizer {
     pub ssrc: u32,
     seq: u16,
-    counter: u32,
+    /// nonce に使う番号。同じ鍵で暗号化するほかの Packetizer と共有する（nonce を使い回さないため）
+    counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Packetizer {
@@ -118,7 +119,16 @@ impl Packetizer {
             seq: rand::random(),
             // Discord のサーバーは nonce が前より大きいかを見ているようで、乱数から始めると
             // 映像の RTP を受け付けないことがあった。公式や他の実装と同じく 0 から数える
-            counter: 0,
+            counter: Default::default(),
+        }
+    }
+
+    /// 同じ鍵で暗号化する別の SSRC 用。nonce の番号は self と共有する
+    pub fn sharing_counter(&self, ssrc: u32) -> Self {
+        Packetizer {
+            ssrc,
+            seq: rand::random(),
+            counter: self.counter.clone(),
         }
     }
 
@@ -172,8 +182,19 @@ impl Packetizer {
 
     fn seal(&mut self, cipher: &Cipher, head: &[u8], body: &[u8]) -> Option<Vec<u8>> {
         // 同じ鍵で nonce を使い回さないよう、カウンターが一周する手前で送るのをやめる
-        let c = self.counter;
-        self.counter = self.counter.checked_add(1)?;
+        use std::sync::atomic::Ordering;
+        // fetch_update は新しい Rust で非推奨、try_update は MSRV（1.92）にないので、自分で回す
+        let mut c = self.counter.load(Ordering::Relaxed);
+        loop {
+            let next = c.checked_add(1)?;
+            match self
+                .counter
+                .compare_exchange_weak(c, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => c = actual,
+            }
+        }
         cipher.seal(head, body, c)
     }
 

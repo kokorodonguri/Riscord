@@ -171,7 +171,20 @@ impl App {
             return;
         };
         match list.iter_mut().find(|x| x.id == c.id) {
-            Some(slot) => *slot = c,
+            Some(slot) => {
+                // 更新の通知の最新メッセージ ID は古いことがあるので、新しい方を残す（DM と同じ扱い）
+                let last = slot.last_message_id.take();
+                *slot = c;
+                if let Some(last) = last {
+                    if slot
+                        .last_message_id
+                        .as_deref()
+                        .is_none_or(|n| crate::message_log::snowflake_cmp(n, &last).is_lt())
+                    {
+                        slot.last_message_id = Some(last);
+                    }
+                }
+            }
             None => list.push(c),
         }
         list.sort_by_key(|c| (c.is_voice(), c.position));
@@ -259,6 +272,12 @@ impl App {
             self.on_dm_channel_event(t, d);
             return;
         };
+        // 一覧を読み込み中なら、届いたあとに当て直すため覚えておく
+        if let Some(pending) = self.channel_events_while_loading.get_mut(&gid) {
+            if pending.len() < 500 {
+                pending.push((t.to_owned(), d.clone()));
+            }
+        }
         // チャンネル名が変わるかもしれない
         self.names_ver = self.names_ver.wrapping_add(1);
         if t == "CHANNEL_DELETE" {

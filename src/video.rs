@@ -14,6 +14,9 @@ mod platform {
         time::Duration,
     };
 
+    /// 音なしで繰り返す GIF の描き直しの間隔
+    const GIF_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
     struct Frame {
         width: u32,
         height: u32,
@@ -56,7 +59,36 @@ mod platform {
     #[derive(Default)]
     struct ThumbnailCache {
         entries: HashMap<String, ThumbnailEntry>,
+        /// 最後に使った順（古い順）
         order: VecDeque<String>,
+        /// 最後に使った時刻。画面に出ているもの（直前に使ったもの）は追い出さない
+        used: HashMap<String, std::time::Instant>,
+    }
+
+    /// サムネイルの控えの数。画面に出ているものだけでこれを超えるときは、一時的に超えたままにする
+    const THUMBNAILS: usize = 32;
+    /// これより最近に使ったサムネイルは画面に出ているものとして追い出さない
+    const THUMBNAIL_SHOWN: Duration = Duration::from_secs(1);
+
+    impl ThumbnailCache {
+        fn touch(&mut self, url: &str) {
+            if let Some(i) = self.order.iter().position(|u| u == url) {
+                if let Some(u) = self.order.remove(i) {
+                    self.order.push_back(u);
+                }
+            }
+            if let Some(t) = self.used.get_mut(url) {
+                *t = std::time::Instant::now();
+            } else {
+                self.used.insert(url.to_owned(), std::time::Instant::now());
+            }
+        }
+
+        fn forget(&mut self, url: &str) -> Option<ThumbnailEntry> {
+            self.order.retain(|entry| entry != url);
+            self.used.remove(url);
+            self.entries.remove(url)
+        }
     }
     struct ThumbnailRequest {
         url: String,
@@ -105,22 +137,40 @@ mod platform {
         let store = thumbnails();
         let mut cache = store.cache.lock().unwrap();
         match cache.entries.get(url) {
-            Some(ThumbnailEntry::Ready(image)) => return Some(image.clone()),
-            Some(ThumbnailEntry::Pending(_)) => return None,
+            Some(ThumbnailEntry::Ready(image)) => {
+                let image = image.clone();
+                cache.touch(url);
+                return Some(image);
+            }
+            Some(ThumbnailEntry::Pending(_)) => {
+                cache.touch(url);
+                return None;
+            }
             Some(ThumbnailEntry::Failed(at)) if at.elapsed() < Duration::from_secs(30) => {
                 return None
             }
             Some(ThumbnailEntry::Failed(_)) => {
-                cache.entries.remove(url);
-                cache.order.retain(|entry| entry != url);
+                cache.forget(url);
             }
             None => (),
         }
-        while cache.entries.len() >= 32 {
-            let Some(old) = cache.order.pop_front() else {
+        // 古い順に追い出す。画面に出ているもの（直前に使ったもの）は追い出さない
+        // （追い出すとすぐ取り直しになり、読み込みが止まらなくなる）
+        while cache.entries.len() >= THUMBNAILS {
+            let Some(old) = cache
+                .order
+                .iter()
+                .find(|u| {
+                    cache
+                        .used
+                        .get(*u)
+                        .is_none_or(|t| t.elapsed() >= THUMBNAIL_SHOWN)
+                })
+                .cloned()
+            else {
                 break;
             };
-            if let Some(ThumbnailEntry::Ready(image)) = cache.entries.remove(&old) {
+            if let Some(ThumbnailEntry::Ready(image)) = cache.forget(&old) {
                 images::release(image);
             }
         }
@@ -129,6 +179,7 @@ mod platform {
             .entries
             .insert(url.to_owned(), ThumbnailEntry::Pending(token.clone()));
         cache.order.push_back(url.to_owned());
+        cache.touch(url);
         let request = ThumbnailRequest {
             url: url.to_owned(),
             width,
@@ -137,8 +188,7 @@ mod platform {
             token,
         };
         if store.queue.try_send(request).is_err() {
-            cache.entries.remove(url);
-            cache.order.retain(|entry| entry != url);
+            cache.forget(url);
             waker.wake_after(Duration::from_millis(500));
         }
         None
@@ -242,7 +292,13 @@ mod platform {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         *dest.lock().unwrap() =
                             Some(frame_from_sample(&sample).ok_or(gst::FlowError::Error)?);
-                        waker.wake();
+                        if muted {
+                            // 本文の中で繰り返す GIF（音なし）は、フレームごとにウィンドウ全体を描き直さないよう
+                            // 30fps 程度にまとめる
+                            waker.wake_after(GIF_FRAME_INTERVAL);
+                        } else {
+                            waker.wake();
+                        }
                         Ok(gst::FlowSuccess::Ok)
                     })
                     .build(),

@@ -213,24 +213,33 @@ impl App {
             }
         }
         let stripped = strip_user(&member);
-        let mut changed = false;
-        let channels: Vec<String> = self.messages.keys().cloned().collect();
-        for cid in channels {
-            if self.guild_of_channel(&cid).as_deref() != Some(gid) {
+        // そのサーバーのチャンネルは一度だけ集める（読み込んだチャンネルごとに全サーバーをなめない）
+        let guild_channels: HashSet<&str> = self
+            .channels
+            .get(gid)
+            .into_iter()
+            .chain(self.threads.get(gid))
+            .flatten()
+            .map(|c| c.id.as_str())
+            .collect();
+        let mut changed = Vec::new();
+        for (cid, list) in self.messages.iter_mut() {
+            if !guild_channels.contains(cid.as_str()) {
                 continue;
             }
-            let Some(list) = self.messages.get_mut(&cid) else {
-                continue;
-            };
+            let mut hit = false;
             for m in list.iter_mut() {
                 if m.author.id == uid && m.member.is_some() {
                     m.member = Some(stripped.clone());
-                    changed = true;
+                    hit = true;
                 }
             }
+            if hit {
+                changed.push(cid.clone());
+            }
         }
-        if changed {
-            self.bump_msgs();
+        for cid in changed {
+            self.bump_channel(&cid);
         }
     }
 }

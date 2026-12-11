@@ -4,6 +4,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 同時に鳴らす数の上限（キー音などで出力を開きすぎない）
 static PLAYING: AtomicUsize = AtomicUsize::new(0);
+/// 設定で選んだ出力デバイス（None は既定）
+static OUTPUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 効果音を鳴らす出力デバイスを決める（通話の出力と同じもの）
+pub fn set_output_device(name: Option<String>) {
+    *OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = name;
+}
+
+/// 鳴らし終わったら（途中で panic しても）数を戻す。戻さないと 4 回で以後鳴らなくなる
+struct Playing;
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        PLAYING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub fn sounds_dir() -> std::path::PathBuf {
     crate::app::config_root().join("riscord/sounds")
@@ -20,18 +36,19 @@ pub fn play(name: &str, volume: f32) {
         .take(40)
         .collect();
     PLAYING.fetch_add(1, Ordering::Relaxed);
+    let playing = Playing;
     std::thread::spawn(move || {
+        let _playing = playing;
         if let Err(e) = play_blocking(&name, volume) {
             eprintln!("効果音を鳴らせませんでした: {e:#}");
         }
-        PLAYING.fetch_sub(1, Ordering::Relaxed);
     });
 }
 
 fn play_blocking(name: &str, volume: f32) -> anyhow::Result<()> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    let dev = cpal::default_host()
-        .default_output_device()
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    let out = OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let dev = crate::voice::find_device(false, out.as_deref())
         .ok_or_else(|| anyhow::anyhow!("no output device"))?;
     let cfg = dev.default_output_config()?;
     let ch = cfg.channels() as usize;

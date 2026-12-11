@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+#[cfg(test)]
 use futures_util::SinkExt;
 #[cfg(test)]
 use futures_util::StreamExt;
@@ -173,6 +174,9 @@ pub enum Cmd {
     /// ゲートウェイにそのまま送る（{"op": …, "d": …}。rest.rs の request_guild_members などで作る）
     Gateway(Value),
 }
+
+/// つながったときの状態の文字（表示はせず、つながっているかの目印として比べる）
+pub const STATUS_CONNECTED: &str = "接続済み";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum VoiceStatus {
@@ -430,8 +434,30 @@ struct Api {
     /// 古い名前を出し続けないよう ROLE_CACHE_TTL を過ぎたら取り直す（ユーザー判断で採用）
     roles: Arc<Mutex<RoleCache>>,
     /// /users/@me/guilds が返した、サーバーごとの自分の権限（見えるチャンネルを絞るのに使う）
-    guild_perms: Arc<Mutex<HashMap<String, u64>>>,
+    guild_perms: Arc<GuildPerms>,
     limits: Arc<ApiLimits>,
+}
+
+#[derive(Default)]
+struct GuildPerms {
+    map: Mutex<HashMap<String, u64>>,
+    /// /users/@me/guilds を読み終えた回数（成功・失敗とも）。0 の間はチャンネルの絞り込みを待つ
+    loaded: tokio::sync::watch::Sender<u64>,
+}
+
+impl GuildPerms {
+    /// 起動直後で一覧をまだ読み終えていなければ、少しだけ待つ
+    /// （待たないと、控えから開いたサーバーで見えないチャンネルまで一覧に出る）
+    async fn wait_first_load(&self) {
+        let mut rx = self.loaded.subscribe();
+        if *rx.borrow_and_update() == 0 {
+            let _ = tokio::time::timeout(Duration::from_secs(10), rx.changed()).await;
+        }
+    }
+
+    fn mark_loaded(&self) {
+        self.loaded.send_modify(|n| *n += 1);
+    }
 }
 
 struct ApiLimits {
@@ -501,6 +527,17 @@ fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> 
         .then(|| Duration::from_secs_f64(seconds.max(0.1)))
 }
 
+/// X-RateLimit-Remaining が 0 なら、X-RateLimit-Reset-After（秒）を返す
+fn bucket_exhausted(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let get = |k: &str| headers.get(k)?.to_str().ok()?.trim().parse::<f64>().ok();
+    if get("x-ratelimit-remaining")? > 0.0 {
+        return None;
+    }
+    let after = get("x-ratelimit-reset-after")?;
+    // 長すぎる値は信用しない（429 のときの扱いと同じく 2 分まで）
+    (after.is_finite() && (0.0..=120.0).contains(&after)).then(|| Duration::from_secs_f64(after))
+}
+
 impl Api {
     async fn request(
         &self,
@@ -532,34 +569,29 @@ impl Api {
         }
         let route = route_key(&method, path);
         for attempt in 0..=MAX_RETRIES {
-            tokio::time::timeout(Duration::from_secs(120), async {
+            // 待ちを終えてから送る枠を取るまでの間に、同じルートが 429 を受けて待ちが延びることがある。
+            // 枠を取ったあとにもう一度確かめ、待つ必要があれば枠を返して待ち直す（429 を重ねて踏まない）
+            let _permit = tokio::time::timeout(Duration::from_secs(120), async {
                 loop {
-                    let global = *self.limits.cooldown.lock().await;
-                    let local = self
-                        .limits
-                        .routes
-                        .lock()
-                        .await
-                        .get(&route)
-                        .copied()
-                        .unwrap_or(global);
-                    let until = global.max(local);
-                    if until <= tokio::time::Instant::now() {
-                        break;
+                    loop {
+                        let until = self.cooldown_until(&route).await;
+                        if until <= tokio::time::Instant::now() {
+                            break;
+                        }
+                        tokio::time::sleep_until(until).await;
                     }
-                    tokio::time::sleep_until(until).await;
+                    let permit = if upload {
+                        &self.limits.uploads
+                    } else {
+                        &self.limits.concurrent
+                    }
+                    .acquire()
+                    .await?;
+                    if self.cooldown_until(&route).await <= tokio::time::Instant::now() {
+                        return Ok::<_, tokio::sync::AcquireError>(permit);
+                    }
                 }
             })
-            .await?;
-            let _permit = tokio::time::timeout(
-                Duration::from_secs(120),
-                if upload {
-                    &self.limits.uploads
-                } else {
-                    &self.limits.concurrent
-                }
-                .acquire(),
-            )
             .await??;
             #[cfg(test)]
             let base = self.base_url.as_deref().unwrap_or(API);
@@ -623,6 +655,7 @@ impl Api {
                 }
                 StatusCode::UNAUTHORIZED => return Err(anyhow::Error::msg(UnauthorizedMarker)),
                 s if !s.is_success() => {
+                    self.note_bucket(&route, r.headers()).await;
                     let body = r.text().await.unwrap_or_default();
                     return Err(anyhow::Error::new(HttpError {
                         status: s.as_u16(),
@@ -630,10 +663,30 @@ impl Api {
                         body,
                     }));
                 }
-                _ => return Ok(r),
+                _ => {
+                    self.note_bucket(&route, r.headers()).await;
+                    return Ok(r);
+                }
             }
         }
         unreachable!()
+    }
+
+    /// そのルートに送ってよくなる時刻（全体の待ちとルートの待ちの遅い方）
+    async fn cooldown_until(&self, route: &str) -> tokio::time::Instant {
+        let global = *self.limits.cooldown.lock().await;
+        let local = self.limits.routes.lock().await.get(route).copied();
+        local.map_or(global, |l| global.max(l))
+    }
+
+    /// バケットの残りが 0 なら、429 を踏む前にリセットまで待つよう覚えておく
+    async fn note_bucket(&self, route: &str, headers: &reqwest::header::HeaderMap) {
+        if let Some(wait) = bucket_exhausted(headers) {
+            let deadline = tokio::time::Instant::now() + wait;
+            let mut routes = self.limits.routes.lock().await;
+            let until = routes.entry(route.to_owned()).or_insert(deadline);
+            *until = (*until).max(deadline);
+        }
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -1264,6 +1317,7 @@ async fn run(
                                 .map(|(i, (name, _))| json!({ "id": i, "filename": name }))
                                 .collect();
                             let payload = body.to_string();
+                            let files = shared_files(files);
                             api.request_with(reqwest::Method::POST, &path, true, |req| {
                                 req.multipart(upload_form(&payload, &files))
                             })
@@ -1309,6 +1363,7 @@ async fn run(
                     } else {
                         // 添付は足すだけ（attachments を書かなければ今の添付は残る）
                         let payload = json!({ "content": content }).to_string();
+                        let files = shared_files(files);
                         api.request_with(reqwest::Method::PATCH, &path, true, |req| {
                             req.multipart(upload_form(&payload, &files))
                         })
@@ -1371,10 +1426,13 @@ async fn load_guild_channels(api: &Api, tx: &Tx, me: &str, gid: String) -> Resul
         api.get::<Vec<Role>>(&role_path),
         api.get::<Member>(&member_path),
     );
+    if !api.guild_perms.map.lock().unwrap().contains_key(&gid) {
+        api.guild_perms.wait_first_load().await;
+    }
     // 見る権限のないチャンネルは本家と同じく出さない（開くと 403 になる）。
     // 自分のロールが分からないときは絞らない（見えるはずのものを隠さないため）
     let filter = match (&roles, &member) {
-        (Ok(roles), Ok(member)) => api.guild_perms.lock().unwrap().get(&gid).map(|owner| {
+        (Ok(roles), Ok(member)) => api.guild_perms.map.lock().unwrap().get(&gid).map(|owner| {
             let base = if *owner == u64::MAX {
                 u64::MAX
             } else {
@@ -1449,6 +1507,9 @@ async fn load_sticker(
         }
         bytes.extend_from_slice(&chunk);
     }
+    // 同時にデコードするのは 2 つまで（重いスタンプが並んでも、ほかの処理のスレッドを使い切らない）
+    static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = DECODE.acquire().await?;
     tokio::task::spawn_blocking(move || crate::sticker::decode(format, &bytes)).await?
 }
 
@@ -1608,15 +1669,25 @@ pub fn profile_error_text(e: &anyhow::Error) -> String {
     }
 }
 
-fn upload_form(payload: &str, files: &[(String, Vec<u8>)]) -> reqwest::multipart::Form {
+/// 送り直しのたびに作るので、中身は Bytes（複製せず参照を数えるだけ）で受け取る
+fn upload_form(payload: &str, files: &[(String, bytes::Bytes)]) -> reqwest::multipart::Form {
     let mut form = reqwest::multipart::Form::new().text("payload_json", payload.to_string());
     for (i, (name, data)) in files.iter().enumerate() {
+        let len = data.len() as u64;
         form = form.part(
             format!("files[{i}]"),
-            reqwest::multipart::Part::bytes(data.clone()).file_name(name.clone()),
+            reqwest::multipart::Part::stream_with_length(reqwest::Body::from(data.clone()), len)
+                .file_name(name.clone()),
         );
     }
     form
+}
+
+fn shared_files(files: Vec<(String, Vec<u8>)>) -> Vec<(String, bytes::Bytes)> {
+    files
+        .into_iter()
+        .map(|(name, data)| (name, bytes::Bytes::from(data)))
+        .collect()
 }
 
 fn nonce() -> String {
@@ -1651,6 +1722,9 @@ fn presence_data(p: &MyPresence) -> Value {
     json!({ "status": p.status, "since": 0, "activities": activities, "afk": false })
 }
 
+/// 再開用の接続先に Hello まで行かずにこの回数続けて失敗したら、既定の接続先に戻す
+const RESUME_URL_ATTEMPTS: u32 = 3;
+
 async fn gateway_loop(
     token: String,
     tx: Tx,
@@ -1663,11 +1737,14 @@ async fn gateway_loop(
     // 一緒に数えると、しばらくオフラインだったあとの再開失敗（op 9）で一からのログインまで何分も待ってしまう
     let mut conn_failures: u32 = 0;
     let mut identify_failures: u32 = 0;
+    // 再開用の接続先（resume_gateway_url）に、Hello まで行かずに続けて失敗した回数
+    let mut resume_url_failures: u32 = 0;
     loop {
         let mut ready = false;
         let mut hello = false;
         // 今回は再開ではなく identify を送る接続か
         let identifying = session.resumable().is_none();
+        let via_resume_url = !identifying && session.resume_url.is_some();
         let end = gateway_once(
             &token,
             &tx,
@@ -1690,6 +1767,16 @@ async fn gateway_loop(
         // Discord まで届いた（Hello を受けた）なら、つなぎ直しの待ち時間を最初に戻す
         if hello {
             conn_failures = 0;
+            resume_url_failures = 0;
+        } else if via_resume_url {
+            // 再開用の接続先がなくなった（長いスリープの間にノードが外れたなど）なら、既定の接続先で再開する。
+            // そこで再開できなければ op 9 が届き、一からログインし直す
+            resume_url_failures += 1;
+            if resume_url_failures >= RESUME_URL_ATTEMPTS {
+                eprintln!("再開用の接続先につながらないので、既定の接続先に戻します");
+                session.resume_url = None;
+                resume_url_failures = 0;
+            }
         }
         // ログインできた（READY / RESUMED まで行った）なら、identify の待ち時間を最初に戻す
         if ready {
@@ -1857,7 +1944,8 @@ async fn gateway_once_at(
             }
         }),
     };
-    ws.send(WsMsg::Text(first.to_string().into())).await?;
+    // ここはまだハートビートの見張りの外なので、詰まったときに数分待たないよう期限を付ける
+    crate::gateway::send_timed(&mut ws, WsMsg::Text(first.to_string().into())).await?;
 
     // コマンド（VC の参加・購読など）は READY / RESUMED のあとに送る。identify の前後に送ると、
     // 認証前として切られたり（4003）、再開の再送より前に古い状態で上書きしたりするため
@@ -1881,7 +1969,7 @@ async fn gateway_once_at(
             }
             "RESUMED" => {
                 *ready = true;
-                tx.send(Status("接続済み".into()));
+                tx.send(Status(STATUS_CONNECTED.into()));
             }
             "TYPING_START" if debug_typing() => {
                 eprintln!(
@@ -2191,17 +2279,26 @@ fn dispatch(t: &str, mut d: Value, tx: &Tx, v_tx: &UnboundedSender<VoiceMsg>) {
             }
         }
         "READY" => {
-            tx.send(Status("接続済み".into()));
+            tx.send(Status(STATUS_CONNECTED.into()));
             let info: Vec<Value> = d["guilds"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .map(|g| {
+                    // ユーザーの READY では、サーバーの設定は properties の中に入っている
+                    let prop = |k: &str| {
+                        if g[k].is_null() {
+                            g["properties"][k].clone()
+                        } else {
+                            g[k].clone()
+                        }
+                    };
                     json!({
-                        "id": g["id"], "owner_id": g["owner_id"], "member_count": g["member_count"],
-                        "joined_at": g["joined_at"], "description": g["description"],
-                        "nsfw_level": g["nsfw_level"], "premium_tier": g["premium_tier"],
-                        "verification_level": g["verification_level"],
+                        "id": g["id"], "owner_id": prop("owner_id"), "member_count": g["member_count"],
+                        "joined_at": g["joined_at"], "description": prop("description"),
+                        "nsfw_level": prop("nsfw_level"), "premium_tier": prop("premium_tier"),
+                        "verification_level": prop("verification_level"),
+                        "default_message_notifications": prop("default_message_notifications"),
                     })
                 })
                 .collect();
@@ -2590,6 +2687,8 @@ async fn voice_task(
     let mut ringing: Option<tokio::task::JoinHandle<()>> = None;
     // ボイスサーバーへの接続の試行番号。入り直し・抜けたら進め、古い試行の結果を捨てる
     let mut connect_gen: u64 = 0;
+    // つなぎかけの試行。新しい試行を始めたら止める（songbird のタイムアウトまで残さない）
+    let mut connecting_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -2624,6 +2723,9 @@ async fn voice_task(
                 }
                 stream.stop_all();
                 connect_gen += 1;
+                if let Some(task) = connecting_task.take() {
+                    task.abort();
+                }
                 if let Some(s) = &mut session {
                     s.leave();
                 }
@@ -2649,6 +2751,9 @@ async fn voice_task(
                 }
                 stream.stop_all();
                 connect_gen += 1;
+                if let Some(task) = connecting_task.take() {
+                    task.abort();
+                }
                 if let Some(t) = target.take() {
                     let _ = gw_tx.send(voice_state_payload(t.guild_id.as_deref(), None, &ctl));
                 }
@@ -2691,6 +2796,9 @@ async fn voice_task(
                     }
                     stream.stop_all();
                     connect_gen += 1;
+                    if let Some(task) = connecting_task.take() {
+                        task.abort();
+                    }
                     target = None;
                     if let Some(s) = &mut session {
                         s.leave();
@@ -2721,6 +2829,9 @@ async fn voice_task(
                         }
                         stream.stop_all();
                         connect_gen += 1;
+                        if let Some(task) = connecting_task.take() {
+                            task.abort();
+                        }
                         target = None;
                         if let Some(s) = &mut session {
                             s.leave();
@@ -2739,6 +2850,9 @@ async fn voice_task(
                         stream.stop_all();
                         if target.take().is_some() {
                             connect_gen += 1;
+                            if let Some(task) = connecting_task.take() {
+                                task.abort();
+                            }
                             if let Some(s) = &mut session {
                                 s.leave();
                             }
@@ -2772,6 +2886,9 @@ async fn voice_task(
                 };
                 let s = session.get_or_insert_with(|| VoiceSession::new(ctl.clone()));
                 connect_gen += 1;
+                if let Some(task) = connecting_task.take() {
+                    task.abort();
+                }
                 let gen = connect_gen;
                 // つながるまで（songbird は最長で 10 秒 × 5 回）ここで待つと、抜ける・ミュートなどの操作と
                 // 20ms ごとの送信の切り替えが止まるので、別のタスクで待って結果を Connected で受け取る
@@ -2785,10 +2902,13 @@ async fn voice_task(
                 ) {
                     Ok(connecting) => {
                         let v_tx = v_tx.clone();
-                        tokio::spawn(async move {
+                        if let Some(old) = connecting_task.take() {
+                            old.abort();
+                        }
+                        connecting_task = Some(tokio::spawn(async move {
                             let result = connecting.await.map_err(|e| format!("{e:#}"));
                             let _ = v_tx.send(VoiceMsg::Connected { gen, result });
-                        });
+                        }));
                         continue;
                     }
                     Err(e) => Err(format!("{e:#}")),
@@ -2856,18 +2976,22 @@ fn voice_state_is_ours(state_session: Option<&str>, gateway_session: Option<&str
 async fn load_lists(api: Api, tx: Tx) {
     match api.get::<Vec<Guild>>("/users/@me/guilds").await {
         Ok(g) => {
-            let mut perms = api.guild_perms.lock().unwrap();
+            let mut perms = api.guild_perms.map.lock().unwrap();
             for guild in &g {
                 perms.insert(guild.id.clone(), if guild.owner { u64::MAX } else { 0 });
             }
             drop(perms);
+            api.guild_perms.mark_loaded();
             tx.send(Event::Guilds(g))
         }
-        Err(e) => tx.send(Event::Error(tr!(
-            "サーバー一覧: {e:#}",
-            "Server list: {e:#}",
-            "服务器列表：{e:#}",
-        ))),
+        Err(e) => {
+            api.guild_perms.mark_loaded();
+            tx.send(Event::Error(tr!(
+                "サーバー一覧: {e:#}",
+                "Server list: {e:#}",
+                "服务器列表：{e:#}",
+            )))
+        }
     }
     match api.get::<Vec<Channel>>("/users/@me/channels").await {
         Ok(c) => tx.send(Event::Dms(c)),
@@ -3101,6 +3225,19 @@ mod tests {
         for invalid in [json!(-1), json!(1e100), json!("bad"), json!([])] {
             assert!(retry_delay(&json!({ "retry_after": invalid })).is_err());
         }
+    }
+
+    #[test]
+    fn exhausted_bucket_waits_for_reset() {
+        let mut h = reqwest::header::HeaderMap::new();
+        assert_eq!(bucket_exhausted(&h), None);
+        h.insert("x-ratelimit-remaining", "1".parse().unwrap());
+        h.insert("x-ratelimit-reset-after", "2.5".parse().unwrap());
+        assert_eq!(bucket_exhausted(&h), None);
+        h.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert_eq!(bucket_exhausted(&h), Some(Duration::from_millis(2500)));
+        h.insert("x-ratelimit-reset-after", "999".parse().unwrap());
+        assert_eq!(bucket_exhausted(&h), None);
     }
 
     #[test]

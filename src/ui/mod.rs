@@ -23,8 +23,8 @@ mod soundboard;
 mod split;
 mod voice_stage;
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering, Ordering::Relaxed};
 use std::sync::Arc;
@@ -258,6 +258,8 @@ pub struct BodyCache {
     pub blocks: Rc<[crate::markdown::Block]>,
     /// 文の塊ごとの組み立て済みの文字（blocks を作り直したら捨てる）
     pub texts: Vec<Option<TextCache>>,
+    /// 本文で実際にメンションしている人の（表示名, ID）とその目印。本文が同じあいだは作り直さない
+    pub mentions: Option<(message::Mentions, u64)>,
 }
 
 /// 1つの文の塊の組み立て結果と、そのときの見た目の条件（スポイラー・メンション・色など）の目印
@@ -265,6 +267,9 @@ pub struct TextCache {
     pub stamp: u64,
     pub pieces: Rc<[message::TextPiece]>,
 }
+
+/// 絵文字の補完の控えの目印（打ちかけの名前・絵文字の版・サーバー・プラグインの版）
+pub type EmojiAcKey = (String, u64, Option<String>, u64);
 
 /// 本文の控えの上限。
 pub const BODY_CACHE_MAX: usize = 2048;
@@ -393,6 +398,8 @@ pub struct Root {
     pub emoji_rows: Option<(emoji::EmojiKey, Rc<Vec<emoji::EmojiRow>>)>,
     /// :名前: の補完で選んでいる候補（打ちかけの名前, 何番目か）
     pub emoji_ac_sel: (String, usize),
+    /// 補完の候補の控え（打ちかけの名前・絵文字の版・サーバー・プラグインの版, 候補）。描画とキーのたびに全絵文字を探し直さない
+    pub emoji_ac_cache: Option<(EmojiAcKey, Vec<crate::emoji::Pick>)>,
     /// スラッシュコマンドの候補で選んでいる位置
     pub cmd_ac_sel: usize,
     /// コマンドの引数の欄（引数の名前 → 欄）と、作ったときのコマンド
@@ -443,6 +450,8 @@ pub struct Root {
     pending_mentions: message::MentionQueue,
     /// 分割表示のときの区画の色・拡大率（一覧の行を作る前に戻す）。分割していなければ None
     pub pane_style: Option<PaneStyle>,
+    /// 最後に描いた時刻。描かれない間（最小化など）は、届いたイベントを待ち受けのループで取り出す
+    last_render: Instant,
     /// チャンネルごとの書きかけ（本文・添付）。移ったらしまい、戻ったら出す
     pub drafts: HashMap<String, Draft>,
     /// いまの入力欄の中身がどのチャンネルのものか（None = まだ決めていない）
@@ -713,6 +722,11 @@ fn default_family() -> SharedString {
     }
 }
 
+/// これより短い間隔の描き直しの予約は、先に予約した期限でまとめて描く
+const WAKE_COALESCE: Duration = Duration::from_millis(100);
+/// これより長く描かれていなければ、描画を待たずにイベントを取り出す
+const POLL_WITHOUT_RENDER: Duration = Duration::from_secs(1);
+
 impl Root {
     /// profile = この区画のアカウントのプロファイル。primary = ウィンドウの最初の区画
     fn new(
@@ -740,33 +754,49 @@ impl Root {
                 crate::update::start(&waker);
             }
         }
-        let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+        // 予約済みの描き直しの期限。早い期限があっても遅い期限は捨てない
+        // （捨てると、早い期限で描いたあと遅い期限で描き直す人がいなくなる。入力中の表示が残るなど）
+        let deadlines: Rc<RefCell<BTreeSet<Instant>>> = Rc::new(RefCell::new(BTreeSet::new()));
         cx.spawn(async move |this: WeakEntity<Root>, cx: &mut AsyncApp| {
             while let Some(d) = rx.next().await {
                 match d {
                     None => {
                         // notify より前に解除する。描画中に届いたイベントも次の描画を起こせる。
                         immediate_pending.store(false, Ordering::Release);
-                        // notify は次の描画までまとめられるので、続けて届いても描くのは1回
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        // notify は次の描画までまとめられるので、続けて届いても描くのは1回。
+                        // しばらく描かれていない（最小化・別のワークスペースで frame callback が止まる）なら、
+                        // イベントがたまり続けないようここで取り出す
+                        let updated = this.update(cx, |root, cx| {
+                            if root.last_render.elapsed() > POLL_WITHOUT_RENDER {
+                                root.app.poll();
+                            }
+                            cx.notify()
+                        });
+                        if updated.is_err() {
                             break;
                         }
                     }
                     Some(d) => {
-                        let at = Instant::now() + d;
-                        if deadline
-                            .get()
-                            .is_some_and(|t| t <= at && t > Instant::now())
+                        let now = Instant::now();
+                        let at = now + d;
                         {
-                            continue;
+                            let mut set = deadlines.borrow_mut();
+                            // 少しだけ早い期限が予約済みなら、それでまとめて描く
+                            // まとめる幅は待ち時間の半分まで（短い間隔の描き直しを間引きすぎない）
+                            let window = WAKE_COALESCE.min(d / 2);
+                            if set
+                                .range(at.checked_sub(window).unwrap_or(now)..=at)
+                                .next()
+                                .is_some_and(|t| *t > now)
+                            {
+                                continue;
+                            }
+                            set.insert(at);
                         }
-                        deadline.set(Some(at));
-                        let (this, deadline) = (this.clone(), deadline.clone());
+                        let (this, deadlines) = (this.clone(), deadlines.clone());
                         cx.spawn(async move |cx: &mut AsyncApp| {
                             cx.background_executor().timer(d).await;
-                            if deadline.get() == Some(at) {
-                                deadline.set(None);
-                            }
+                            deadlines.borrow_mut().remove(&at);
                             let _ = this.update(cx, |_, cx| cx.notify());
                         })
                         .detach();
@@ -1265,6 +1295,7 @@ impl Root {
             header_more: Vec::new(),
             emoji_rows: None,
             emoji_ac_sel: (String::new(), 0),
+            emoji_ac_cache: None,
             cmd_ac_sel: 0,
             cmd_inputs: HashMap::new(),
             cmd_subs: Vec::new(),
@@ -1297,6 +1328,7 @@ impl Root {
             pane_id: cx.entity_id().as_u64(),
             pending_mentions: Default::default(),
             pane_style: None,
+            last_render: Instant::now(),
             drafts: HashMap::new(),
             draft_at: None,
             esc_composing: false,
@@ -1453,6 +1485,7 @@ impl Root {
             self.app.apply_theme(true);
         }
         self.app.window_focused = self.pane_active(window, cx);
+        self.last_render = Instant::now();
         self.app.poll();
         if self
             .video

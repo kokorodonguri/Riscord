@@ -143,7 +143,7 @@ pub fn spawn(waker: Waker) -> (UnboundedSender<Cmd>, Receiver<Event>) {
             ] },
         })));
         send(Event::GatewayReady);
-        send(Event::Status("接続済み".into()));
+        send(Event::Status(crate::net::STATUS_CONNECTED.into()));
         let mut next = 2000u64;
         let mut messages = std::collections::HashMap::<String, Vec<Message>>::new();
         let mut initialized = std::collections::HashSet::<String>::new();

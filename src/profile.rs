@@ -3,7 +3,8 @@
 //! 名前なしは既定のプロファイルで、保存先は従来どおり（設定フォルダの riscord 直下）
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 static NAME: OnceLock<Option<String>> = OnceLock::new();
 /// 起動中はプロファイルの lock を持ち続ける（同じアカウントのウィンドウを2つ開かせない）
@@ -225,7 +226,55 @@ pub fn remember_account(name: Option<&str>, display: &str) {
     let p = account_dir(name).join("account");
     if std::fs::read_to_string(&p).ok().as_deref() != Some(display) {
         let _ = std::fs::write(p, display);
+        forget_rows();
     }
+}
+
+/// 設定画面に並べるプロファイルの1行
+#[derive(Clone)]
+pub struct ProfileRow {
+    /// None は既定のプロファイル
+    pub name: Option<String>,
+    /// ほかのウィンドウで開いているか
+    pub running: bool,
+    pub account: Option<String>,
+}
+
+/// rows と account_name_cached の控えを使い回す時間。描画のたびにフォルダを読んだりロックを取ったりしない
+/// （ロックを一瞬取る間に別のプロセスが同じプロファイルで起動すると「もう開いています」で失敗するため）
+const ROWS_TTL: Duration = Duration::from_secs(2);
+
+static ROWS: Mutex<Option<(Instant, Vec<ProfileRow>)>> = Mutex::new(None);
+
+/// 既定とすべてのプロファイルの一覧（開いているか・アカウント名つき）。数秒ごとにだけ読み直す
+pub fn rows() -> Vec<ProfileRow> {
+    let mut cached = ROWS.lock().unwrap();
+    if let Some((_, rows)) = cached.as_ref().filter(|(at, _)| at.elapsed() < ROWS_TTL) {
+        return rows.clone();
+    }
+    let rows: Vec<ProfileRow> = std::iter::once(None)
+        .chain(list().into_iter().map(Some))
+        .map(|name| ProfileRow {
+            running: is_running(name.as_deref()),
+            account: account_name(name.as_deref()),
+            name,
+        })
+        .collect();
+    *cached = Some((Instant::now(), rows.clone()));
+    rows
+}
+
+/// rows の控えを捨てる（作った・消した・ログインしたとき）
+fn forget_rows() {
+    *ROWS.lock().unwrap() = None;
+}
+
+/// account_name を、rows の控えから引く（描画のたびにファイルを読まない）
+pub fn account_name_cached(name: Option<&str>) -> Option<String> {
+    rows()
+        .into_iter()
+        .find(|r| r.name.as_deref() == name)
+        .and_then(|r| r.account)
 }
 
 /// そのプロファイル（None は既定）で最後にログインしたアカウントの名前
@@ -237,6 +286,7 @@ pub fn account_name(name: Option<&str>) -> Option<String> {
 
 /// プロファイルを作る（フォルダだけ）
 pub fn create(name: &str) -> std::io::Result<()> {
+    forget_rows();
     std::fs::create_dir_all(dir_for(&shared_dir(), Some(name)))
 }
 
@@ -250,6 +300,7 @@ pub fn remove(name: &str) -> std::io::Result<()> {
         )));
     }
     std::fs::remove_dir_all(dir_for(&shared_dir(), Some(name)))?;
+    forget_rows();
     let cache = crate::app::cache_root()
         .join("riscord")
         .join("profiles")

@@ -386,7 +386,8 @@ pub async fn run(
 
     // ---- 送受信の準備 ----
     let mut packetizer = Packetizer::new(video_ssrc);
-    let mut rtcp_out = Packetizer::new(ssrc);
+    // 映像と RTCP は同じ鍵で暗号化するので、nonce の番号を共有する
+    let mut rtcp_out = packetizer.sharing_counter(ssrc);
     let mut depack = rtp::Depacketizer::default();
     let mut reorder = rtp::Reorder::default();
     let mut streamer_video: Option<u32> = None;
@@ -450,6 +451,8 @@ pub async fn run(
     let started = Instant::now();
     // RISCORD_DEBUG_STREAM 用: 配信で送ったものの数（映らないときにどこで止まっているかを見る）
     let mut sent = SendStats::default();
+    // 続けて失敗した送信の数（一時的な失敗が続くときだけ配信を終える）
+    let mut send_errors: u32 = 0;
     let mut last_stats = Instant::now();
     // 送信者レポート（SR）用: 最後に送ったフレームの RTP 時刻と、その時刻
     let mut last_frame: Option<(u32, Instant)> = None;
@@ -659,11 +662,22 @@ pub async fn run(
                     }
                     sent.packets += 1;
                     sent.bytes += p.len() as u64;
-                    udp.send(&p).await.context(tr!(
-                        "配信の映像を送信できません",
-                        "Can't send the stream video",
-                        "无法发送直播画面"
-                    ))?;
+                    // 一時的な失敗（前の送信への ICMP で返る ECONNREFUSED、送信バッファの一時的な不足など）では
+                    // 配信を止めず、そのパケットだけ捨てる。続けて失敗したときだけ終える
+                    match udp.send(&p).await {
+                        Ok(_) => send_errors = 0,
+                        Err(e) if transient_send_error(&e) && send_errors < MAX_SEND_ERRORS => {
+                            send_errors += 1;
+                            sent.dropped += 1;
+                        }
+                        Err(e) => {
+                            return Err(anyhow::Error::new(e).context(tr!(
+                                "配信の映像を送信できません",
+                                "Can't send the stream video",
+                                "无法发送直播画面"
+                            )))
+                        }
+                    }
                 }
                 sent.payload_bytes += data.len() as u64;
                 last_frame = Some((e.rtp_ts, Instant::now()));
@@ -739,6 +753,18 @@ fn consume_watch_packets(
     }
 }
 
+/// 一時的な送信の失敗をこの回数続けて許す
+const MAX_SEND_ERRORS: u32 = 200;
+
+/// すぐ収まる送信の失敗か（Linux の connected UDP では、前の送信への ICMP で ECONNREFUSED が返ることがある）
+fn transient_send_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    // ENOBUFS（送信バッファの一時的な不足）は ErrorKind では表せないので番号で見る
+    const ENOBUFS: i32 = 105;
+    matches!(e.kind(), ConnectionRefused | WouldBlock | Interrupted)
+        || (cfg!(target_os = "linux") && e.raw_os_error() == Some(ENOBUFS))
+}
+
 /// 配信で送ったものの数（RISCORD_DEBUG_STREAM 用）
 #[derive(Debug, Default)]
 struct SendStats {
@@ -746,6 +772,8 @@ struct SendStats {
     keyframes: u32,
     not_ready: u32,
     encrypt_failed: u32,
+    /// 一時的な送信の失敗で捨てたパケット
+    dropped: u32,
     packets: u32,
     bytes: u64,
     payload_bytes: u64,

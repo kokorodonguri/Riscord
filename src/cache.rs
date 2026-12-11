@@ -90,15 +90,34 @@ pub fn generation(profile: Option<&str>) -> u64 {
         .unwrap_or(&0)
 }
 
+/// 控えを書く順番の番号。作った順に取り、書くときにこれより新しい番号を書いていたら捨てる
+/// （裏のスレッドがロックを取る順は決まらないので、古い控えが新しい控えを上書きしないように）
+static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static WRITTEN_SEQ: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, u64>>> =
+    std::sync::OnceLock::new();
+
+/// 控えを作ったときに取る番号
+pub fn next_write_seq() -> u64 {
+    WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn write_if_current(
     profile: Option<&str>,
     bytes: &[u8],
     generation: u64,
+    seq: u64,
 ) -> std::io::Result<()> {
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     if self::generation(profile) != generation {
         return Ok(());
     }
+    let mut written = WRITTEN_SEQ.get_or_init(Default::default).lock().unwrap();
+    let last = written.entry(path(profile)).or_insert(0);
+    if *last > seq {
+        return Ok(());
+    }
+    *last = seq;
+    drop(written);
     write_unlocked(profile, bytes)
 }
 
@@ -167,6 +186,22 @@ pub fn remove(profile: Option<&str>) {
 const MAX_IMAGES: usize = 3000;
 const KEEP_IMAGES: usize = 2000;
 
+/// 前に間引いてから 1 時間たっていれば、裏で画像の控えを間引く（起動したままでも上限を超えて増え続けないように）
+pub fn prune_images_if_due() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    match *last {
+        // 起動時は呼び出し元が別に間引いている
+        None => *last = Some(now),
+        Some(at) if now.duration_since(at) >= std::time::Duration::from_secs(3600) => {
+            *last = Some(now);
+            std::thread::spawn(prune_images);
+        }
+        Some(_) => {}
+    }
+}
+
 /// アイコンの控えを上限まで減らす（起動時に裏で1回）
 pub fn prune_images() {
     let Ok(dir) = std::fs::read_dir(image_dir()) else {
@@ -193,12 +228,18 @@ mod generation_tests {
     fn removal_invalidates_queued_writes() {
         let profile = Some("cache-generation-test");
         let old = generation(profile);
-        write_if_current(profile, b"old", old).unwrap();
+        write_if_current(profile, b"old", old, next_write_seq()).unwrap();
         remove(profile);
-        write_if_current(profile, b"stale", old).unwrap();
+        write_if_current(profile, b"stale", old, next_write_seq()).unwrap();
         assert!(!path(profile).exists());
-        write_if_current(profile, b"new", generation(profile)).unwrap();
+        write_if_current(profile, b"new", generation(profile), next_write_seq()).unwrap();
         assert_eq!(std::fs::read(path(profile)).unwrap(), b"new");
+        // あとから届いた古い番号の控えでは上書きしない
+        let older = next_write_seq();
+        let newer = next_write_seq();
+        write_if_current(profile, b"newest", generation(profile), newer).unwrap();
+        write_if_current(profile, b"older", generation(profile), older).unwrap();
+        assert_eq!(std::fs::read(path(profile)).unwrap(), b"newest");
         remove(profile);
     }
 }

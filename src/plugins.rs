@@ -225,7 +225,8 @@ const LIB: &str = include_str!("../plugins/_lib.lua");
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    Send(String, String),
+    /// （チャンネル, 本文, 自動送信か）。自動送信（受信・タイマーなどから）は開いているチャンネルにしか送れない
+    Send(String, String, bool),
     /// デスクトップ通知（タイトル, 本文）
     Notify(String, String),
     /// クリップボードへ文字列を書く
@@ -432,6 +433,7 @@ impl Runtime {
         let user = Rc::new(Cell::new(false));
         let api = lua.create_table()?;
         let q = queue.clone();
+        let sender_user = user.clone();
         api.set(
             "send_message",
             lua.create_function(move |_, (channel, content): (String, String)| {
@@ -447,7 +449,8 @@ impl Runtime {
                         "发送内容无效，或发送队列已满"
                     )));
                 }
-                q.borrow_mut().push(Action::Send(channel, content));
+                q.borrow_mut()
+                    .push(Action::Send(channel, content, !sender_user.get()));
                 Ok(())
             })?,
         )?;
@@ -1735,7 +1738,9 @@ mod tests {
     #[test]
     fn restricted_lua_and_command_queue() {
         let (r, dir) = runtime("assert(io == nil and os == nil and package == nil and require == nil and pcall == nil); return {start=function() riscord.send_message('123', 'hello') end}");
-        assert!(matches!(&r.queue.borrow()[0], Action::Send(c, s) if c == "123" && s == "hello"));
+        assert!(
+            matches!(&r.queue.borrow()[0], Action::Send(c, s, _) if c == "123" && s == "hello")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -2405,7 +2410,7 @@ mod tests {
             assert!(plugins.command(&format!("/fw hello {i}"), "1"));
             let actions = plugins.tick().0;
             assert!(
-                matches!(&actions[..], [Action::Send(c, _)] if c == "1"),
+                matches!(&actions[..], [Action::Send(c, _, false)] if c == "1"),
                 "{actions:?}"
             );
         }

@@ -305,13 +305,27 @@ impl App {
             .and_then(|c| c.last_message_id.clone())
     }
 
+    /// 最新のメッセージが削除されたら、チャンネルの last_message_id を読み込んだ中で残っている最新に戻す。
+    /// そのままだと、別端末で付けた既読（削除の一つ前まで）を古いものとして捨ててしまう
+    pub(crate) fn forget_deleted_last_message(&mut self, channel_id: &str, id: &str) {
+        let fallback = self.latest_live_message(channel_id).map(|m| m.id.clone());
+        if let Some(c) = self
+            .dms
+            .iter_mut()
+            .chain(self.channels.values_mut().flatten())
+            .chain(self.threads.values_mut().flatten())
+            .find(|c| c.id == channel_id)
+        {
+            if c.last_message_id.as_deref() == Some(id) {
+                c.last_message_id = fallback;
+            }
+        }
+    }
+
     /// 手元で分かるチャンネルの最新メッセージ ID（読み込んだ一覧の末尾とチャンネルの last_message_id の新しい方）
     pub fn latest_known_message(&self, channel_id: &str) -> Option<String> {
-        let loaded = self
-            .messages
-            .get(channel_id)
-            .and_then(|l| l.last())
-            .map(|m| m.id.clone());
+        // 削除済みで記録に残しているだけのメッセージは数えない（既読はそれより前にしか付けられない）
+        let loaded = self.latest_live_message(channel_id).map(|m| m.id.clone());
         let last = self.channel_last_message(channel_id);
         match (loaded, last) {
             (Some(a), Some(b)) => Some(if crate::message_log::snowflake_cmp(&a, &b).is_lt() {

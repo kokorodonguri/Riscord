@@ -66,6 +66,10 @@ struct Cache {
     map: HashMap<String, Slot>,
     tick: u64,
     bytes: usize,
+    /// 直前の描画が始まったときの番号。これより後に使ったものは画面に出ているので捨てない。
+    /// 分割表示では区画ごとに描画が始まるので、1つ前の区切りまでさかのぼって守る
+    shown_since: u64,
+    frame_start: u64,
 }
 
 struct Slot {
@@ -123,16 +127,25 @@ impl Cache {
         }
     }
 
-    /// 件数・バイト数が上限に収まるまで、keep 以外を古い順に捨てる。
+    /// 描画の始まりの印。evict はこれより前に使ったものだけを捨てる
+    fn begin_frame(&mut self) {
+        self.shown_since = self.frame_start;
+        self.frame_start = self.tick;
+    }
+
+    /// 件数・バイト数が上限に収まるまで、keep と画面に出ているもの以外を古い順に捨てる。
+    /// 画面に出ているものだけで上限を超えるときは、一時的に超えたままにする
+    /// （捨てるとすぐ同じ描画で取り直しになり、読み込みが止まらなくなる）。
     /// 上限を超えるのは新しく入れたときだけなので、そのときだけ一番古いものを探す
     fn evict(&mut self, keep: &str, dropped: &mut Vec<Arc<RenderImage>>) {
         while self.map.len() > MAX_CACHE_ENTRIES
             || (self.bytes > MAX_CACHE_BYTES && self.map.len() > 1)
         {
+            let shown_since = self.shown_since;
             let Some(oldest) = self
                 .map
                 .iter()
-                .filter(|(k, _)| k.as_str() != keep)
+                .filter(|(k, s)| k.as_str() != keep && s.used <= shown_since)
                 .min_by_key(|(_, s)| s.used)
                 .map(|(k, _)| k.clone())
             else {
@@ -391,6 +404,8 @@ pub fn release(img: Arc<RenderImage>) {
 
 /// 捨てた画像（GPU のテクスチャを解放するため）
 pub fn take_dropped() -> Vec<Arc<RenderImage>> {
+    // 描画の頭で呼ばれるので、ここで描画の区切りも付ける
+    store().cache.lock().unwrap().begin_frame();
     std::mem::take(&mut *store().dropped.lock().unwrap())
 }
 
@@ -839,6 +854,9 @@ mod cache_tests {
         }
         // 一番古い k0 を使い直すと、次に捨てられるのは k1
         c.touch("k0");
+        // 描画が2回進めば、どれも画面から外れたものとして扱える
+        c.begin_frame();
+        c.begin_frame();
         c.insert("new".into(), Entry::Pending(Arc::new(()), false));
         c.evict("new", &mut dropped);
         assert_eq!(c.map.len(), MAX_CACHE_ENTRIES);
@@ -863,6 +881,29 @@ mod cache_tests {
             dropped.is_empty(),
             "読み込み中のものは GPU に何も持っていない"
         );
+    }
+
+    #[test]
+    fn does_not_evict_images_shown_in_the_current_frames() {
+        let mut c = Cache::default();
+        let mut dropped = Vec::new();
+        c.begin_frame();
+        c.begin_frame();
+        // 1 フレームで上限より多くの画像を使う
+        for i in 0..MAX_CACHE_ENTRIES + 10 {
+            c.insert(format!("k{i}"), Entry::Pending(Arc::new(()), false));
+            c.evict(&format!("k{i}"), &mut dropped);
+        }
+        assert_eq!(c.map.len(), MAX_CACHE_ENTRIES + 10, "表示中は捨てない");
+        // 2 フレーム後、使われなくなったものから上限まで捨てる
+        c.begin_frame();
+        c.begin_frame();
+        c.touch("k0");
+        c.insert("new".into(), Entry::Pending(Arc::new(()), false));
+        c.evict("new", &mut dropped);
+        assert_eq!(c.map.len(), MAX_CACHE_ENTRIES);
+        assert!(c.contains_key("k0"));
+        assert!(c.contains_key("new"));
     }
 }
 

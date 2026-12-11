@@ -51,7 +51,7 @@ pub fn invite_link(code: &str) -> String {
 impl App {
     /// メインのゲートウェイにつながっているか（再接続中・ログイン前は false）
     pub fn gateway_ok(&self) -> bool {
-        self.gateway_status == "接続済み"
+        self.gateway_status == crate::net::STATUS_CONNECTED
     }
 
     /// このボイスチャンネルの招待を作れるか。権限がまだ分からないときは作ってみて、断られたら知らせる

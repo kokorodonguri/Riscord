@@ -173,6 +173,10 @@ impl Overwrite {
 pub const ADMINISTRATOR: u64 = 1 << 3;
 pub const VIEW_CHANNEL: u64 = 1 << 10;
 pub const SEND_MESSAGES: u64 = 1 << 11;
+pub const SEND_TTS_MESSAGES: u64 = 1 << 12;
+pub const EMBED_LINKS: u64 = 1 << 14;
+pub const ATTACH_FILES: u64 = 1 << 15;
+pub const MENTION_EVERYONE: u64 = 1 << 17;
 pub const USE_APPLICATION_COMMANDS: u64 = 1 << 31;
 pub const MANAGE_THREADS: u64 = 1 << 34;
 pub const CREATE_PUBLIC_THREADS: u64 = 1 << 35;
@@ -230,6 +234,18 @@ pub fn channel_permissions(
     p = (p & !deny) | allow;
     if let Some(o) = ow.iter().find(|o| o.is_member() && o.id == me) {
         p = (p & !bits(&o.deny)) | bits(&o.allow);
+    }
+    implicit_permissions(p)
+}
+
+/// Discord の暗黙の拒否: 見られないチャンネルでは何もできず、送れないチャンネルでは添付・埋め込み・
+/// @everyone・読み上げもできない
+pub fn implicit_permissions(p: u64) -> u64 {
+    if p & VIEW_CHANNEL == 0 {
+        return 0;
+    }
+    if p & SEND_MESSAGES == 0 {
+        return p & !(SEND_TTS_MESSAGES | EMBED_LINKS | ATTACH_FILES | MENTION_EVERYONE);
     }
     p
 }
@@ -344,7 +360,18 @@ pub struct ForumTag {
     pub moderated: bool,
 }
 
+/// 権限の上書き（permission_overwrites）を持てるチャンネルの種類か
+/// （テキスト・ボイス・カテゴリ・アナウンス・ステージ・フォーラム・メディア）
+pub fn kind_supports_overwrites(kind: u8) -> bool {
+    matches!(kind, 0 | 2 | 4 | 5 | 13 | 15 | 16)
+}
+
 impl Channel {
+    /// 権限の上書きを持てるチャンネルか
+    pub fn supports_overwrites(&self) -> bool {
+        kind_supports_overwrites(self.kind)
+    }
+
     pub const TEXT: u8 = 0;
     pub const CATEGORY: u8 = 4;
     pub const NEWS: u8 = 5;
@@ -974,7 +1001,14 @@ impl MessageEdit {
             mention_roles: get(d, "mention_roles"),
             mention_everyone: get(d, "mention_everyone"),
             attachments: get(d, "attachments"),
-            poll: d.get("poll").map(|v| Poll::deserialize(v).ok()),
+            // null は投票が消えた（Some(None)）。読めない中身なら、今の投票を消さずに変えない（None）
+            poll: d.get("poll").and_then(|v| {
+                if v.is_null() {
+                    Some(None)
+                } else {
+                    Poll::deserialize(v).ok().map(Some)
+                }
+            }),
             flags: get(d, "flags"),
             edited_timestamp: get(d, "edited_timestamp"),
         };
@@ -1259,6 +1293,16 @@ mod permission_tests {
             serde_json::json!([{ "id": ME, "type": 1, "allow": "1024", "deny": "0" }]),
         );
         assert!(can_view(&allowed, G, 0, &[], ME));
+    }
+
+    #[test]
+    fn implicit_denies_follow_view_and_send() {
+        let all = VIEW_CHANNEL | SEND_MESSAGES | ATTACH_FILES | EMBED_LINKS | PIN_MESSAGES;
+        assert_eq!(implicit_permissions(all), all);
+        assert_eq!(implicit_permissions(all & !VIEW_CHANNEL), 0);
+        let no_send = implicit_permissions(all & !SEND_MESSAGES);
+        assert_eq!(no_send & (ATTACH_FILES | EMBED_LINKS), 0);
+        assert_ne!(no_send & PIN_MESSAGES, 0, "送信と関係ない権限は残す");
     }
 
     #[test]

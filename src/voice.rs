@@ -34,6 +34,18 @@ const SOUND_EMPTY_MAX: usize = 1_000;
 const SOUND_PACKET_MAX: usize = 100_000;
 /// 音声検出で閉じるまでの猶予
 const VAD_HANG: Duration = Duration::from_millis(300);
+/// 開いてからこれより早く作り直しになったら、続けて失敗しているとみなして待ちを延ばす
+const RESTART_STORM: Duration = Duration::from_secs(2);
+const RESTART_BACKOFF_MIN: Duration = Duration::from_millis(500);
+const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(8);
+
+/// 作り直しが要るエラーか。音の途切れ（xrun）や、既定の出力先への自動の切り替えでは作り直さない
+fn needs_rebuild(e: &cpal::Error) -> bool {
+    !matches!(
+        e.kind(),
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
+}
 
 fn f32_load(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Relaxed))
@@ -231,7 +243,7 @@ fn dev_name(d: &cpal::Device) -> Option<String> {
     d.description().ok().map(|x| x.name().to_string())
 }
 
-fn find_device(input: bool, name: Option<&str>) -> Option<cpal::Device> {
+pub(crate) fn find_device(input: bool, name: Option<&str>) -> Option<cpal::Device> {
     let host = cpal::default_host();
     if let Some(name) = name {
         let found = if input {
@@ -404,12 +416,27 @@ impl AudioIo {
             let mut input = None;
             let mut output = None;
             let mut seen_gen = ctl.restart_generation();
+            // 開き直しの間隔。開いてすぐまた作り直しになるのが続くときは、待ちを延ばしてから開く
+            let mut opened_at: Option<Instant> = None;
+            let mut backoff = Duration::ZERO;
             while !stop2.load(Relaxed) {
                 let g = ctl.restart_generation();
                 if g != seen_gen {
                     seen_gen = g;
                     input = None;
                     output = None;
+                    if opened_at.is_some_and(|t| t.elapsed() < RESTART_STORM) {
+                        backoff = (backoff * 2).clamp(RESTART_BACKOFF_MIN, RESTART_BACKOFF_MAX);
+                        let until = Instant::now() + backoff;
+                        while !stop2.load(Relaxed) && Instant::now() < until {
+                            std::thread::park_timeout(until - Instant::now());
+                        }
+                        if stop2.load(Relaxed) {
+                            break;
+                        }
+                    } else {
+                        backoff = Duration::ZERO;
+                    }
                 }
                 if input.is_none() || (out.is_some() && output.is_none()) {
                     let (new_input, new_output) = open_streams(
@@ -426,6 +453,7 @@ impl AudioIo {
                     }
                 }
                 let opened = Instant::now();
+                opened_at = Some(opened);
                 while !stop2.load(Relaxed) && ctl.restart_generation() == seen_gen {
                     if (input.is_none() || (out.is_some() && output.is_none()))
                         && opened.elapsed() >= Duration::from_secs(5)
@@ -475,10 +503,12 @@ fn open_streams(
             let mut rs = Resampler::new(config.sample_rate, RATE, 2);
             let (ctl2, mic2) = (ctl.clone(), mic.clone());
             let mut last_loud = Instant::now() - VAD_HANG;
-            let mut st = Vec::new();
-            let mut rsd = Vec::new();
-            let mut denoised = Vec::new();
-            let mut denoiser: Option<Denoiser> = None;
+            // 音のコールバックの中でメモリを確保しないよう、先に大きめに取っておく
+            let mut st = Vec::with_capacity(FRAME * 8);
+            let mut rsd = Vec::with_capacity(FRAME * 8);
+            let mut denoised = Vec::with_capacity(FRAME * 8);
+            // ノイズ抑制の状態も先に作る（オンにした瞬間にコールバックの中で確保しない）
+            let mut denoiser = Denoiser::new();
             let mut on_input = move |data: &[f32]| {
                 let gain = f32_load(&ctl2.in_gain);
                 st.clear();
@@ -489,12 +519,11 @@ fn open_streams(
                 rs.run(&st, &mut rsd);
                 // 雑音を消してから音量を測る（雑音で音声検出が開かないように）
                 if ctl2.noise_suppression.load(Relaxed) {
-                    denoiser
-                        .get_or_insert_with(Denoiser::new)
-                        .run(&rsd, &mut denoised);
+                    denoiser.run(&rsd, &mut denoised);
                     std::mem::swap(&mut rsd, &mut denoised);
                 } else {
-                    denoiser = None;
+                    // オフの間に溜めた分は、次にオンにしたときに流さない
+                    denoiser.pending.clear();
                 }
                 let rms = if rsd.is_empty() {
                     0.0
@@ -513,9 +542,11 @@ fn open_streams(
                 mic2.push(&rsd, MIC_MAX);
             };
             let restart = ctl.clone();
-            let err = move |e| {
+            let err = move |e: cpal::Error| {
                 eprintln!("audio input: {e}");
-                restart.request_restart();
+                if needs_rebuild(&e) {
+                    restart.request_restart();
+                }
             };
             let s = match fmt {
                 cpal::SampleFormat::F32 => {
@@ -574,7 +605,8 @@ fn open_streams(
             let config: cpal::StreamConfig = cfg.into();
             let mut rs = Resampler::new(RATE, config.sample_rate, 2);
             let (ctl2, out2) = (ctl.clone(), out.clone());
-            let mut pending: VecDeque<f32> = VecDeque::with_capacity(FRAME * 4);
+            // デバイスのバッファが大きくても、コールバックの中で確保し直さない大きさにしておく
+            let mut pending: VecDeque<f32> = VecDeque::with_capacity(FRAME * 16);
             let mut tmp = Vec::with_capacity(FRAME * 2);
             let mut chunk: Vec<f32> = Vec::with_capacity(FRAME);
             let mut fill = move |frames: usize, write: &mut dyn FnMut(usize, f32)| {
@@ -616,9 +648,11 @@ fn open_streams(
                 }
             };
             let restart = ctl.clone();
-            let err = move |e| {
+            let err = move |e: cpal::Error| {
                 eprintln!("audio output: {e}");
-                restart.request_restart();
+                if needs_rebuild(&e) {
+                    restart.request_restart();
+                }
             };
             let s = match fmt {
                 cpal::SampleFormat::F32 => dev.build_output_stream::<f32, _, _>(
@@ -960,8 +994,12 @@ pub struct VoiceSession {
     users: Arc<Mutex<HashMap<u32, String>>>,
     /// leave で止めた音声スレッド。次に音声を開く前に終わるのを待つ（デバイスを取り合わない）
     closing: Option<std::thread::JoinHandle<()>>,
+    /// closing が終わるのを待つ future。接続の試行が重なっても、どの試行からも待てるよう共有する
+    closing_wait: Option<ClosingWait>,
     muted: bool,
 }
+
+type ClosingWait = futures_util::future::Shared<futures_util::future::BoxFuture<'static, ()>>;
 
 impl VoiceSession {
     pub fn new(ctl: Arc<VoiceCtl>) -> Self {
@@ -997,6 +1035,7 @@ impl VoiceSession {
             io: None,
             users,
             closing: None,
+            closing_wait: None,
             muted: true,
         }
     }
@@ -1052,17 +1091,32 @@ impl VoiceSession {
         };
         self.users.lock().unwrap().clear();
         let connecting = self.driver.connect(info);
-        // 前の通話の音声スレッドが止まりきるのも待つ（次に音声を開くときにデバイスを取り合わない）
+        // 前の通話の音声スレッドが止まりきるのも待つ（次に音声を開くときにデバイスを取り合わない）。
+        // 接続中にもう一度ボイスサーバーが割り当てられても、どの試行も同じ終わりを待つ
         let closing = if self.io.is_none() {
-            self.closing.take()
+            if let Some(t) = self.closing.take() {
+                use futures_util::FutureExt as _;
+                let before = self.closing_wait.take();
+                self.closing_wait = Some(
+                    async move {
+                        if let Some(before) = before {
+                            before.await;
+                        }
+                        // デバイスを閉じ終わるまで数秒かかることがあるので、非同期のワーカーでは待たない
+                        let _ = tokio::task::spawn_blocking(move || t.join()).await;
+                    }
+                    .boxed()
+                    .shared(),
+                );
+            }
+            self.closing_wait.clone()
         } else {
             None
         };
         Ok(async move {
             connecting.await?;
-            if let Some(t) = closing {
-                // デバイスを閉じ終わるまで数秒かかることがあるので、非同期のワーカーでは待たない
-                let _ = tokio::task::spawn_blocking(move || t.join()).await;
+            if let Some(wait) = closing {
+                wait.await;
             }
             Ok(())
         })
@@ -1070,6 +1124,8 @@ impl VoiceSession {
 
     /// begin_connect の future が Ok で終わったあとに呼ぶ。音声を開いてマイクを流し始める
     pub fn finish_connect(&mut self) {
+        // ここに来たときは前の通話の音声スレッドは止まりきっている
+        self.closing_wait = None;
         // 前の通話の音声スレッドが止まりきってから空にする（止まる直前に積んだ音を次の通話で流さない）
         self.mic.clear();
         self.out.clear();

@@ -119,7 +119,7 @@ fn parse_channel(
         return None;
     }
     let kind = u8::try_from(value.get("type")?.as_u64()?).ok()?;
-    if !matches!(kind, 0 | 2 | 4 | 5 | 13 | 15 | 16) {
+    if !crate::model::kind_supports_overwrites(kind) {
         return None;
     }
     let parent_id = match value.get("parent_id") {
@@ -217,10 +217,7 @@ impl App {
         let Some(channel) = self.find_guild_channel(guild_id, channel_id) else {
             return;
         };
-        if !valid_id(guild_id)
-            || !valid_id(channel_id)
-            || !matches!(channel.kind, 0 | 2 | 4 | 5 | 13 | 15 | 16)
-        {
+        if !valid_id(guild_id) || !valid_id(channel_id) || !channel.supports_overwrites() {
             return;
         }
         let mut admin = RoleAdmin::new(guild_id.to_owned());

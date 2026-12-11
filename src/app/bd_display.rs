@@ -13,6 +13,8 @@ pub struct GuildInfo {
     pub nsfw_level: u8,
     pub premium_tier: u8,
     pub verification_level: u8,
+    /// サーバーの既定の通知（0 = すべてのメッセージ、1 = @メンションのみ）。分からなければ None
+    pub default_notifications: Option<u8>,
 }
 
 /// ボイスの参加者の行に足すもの（EditUsers・MoreRoleColors）
@@ -71,6 +73,23 @@ pub fn parse_map(s: &str) -> Vec<(String, String)> {
             (!k.is_empty()).then(|| (k.to_string(), v.to_string()))
         })
         .collect()
+}
+
+/// opt_map の控え1つ（プラグイン, 項目, 元の文字列, 読んだ結果）
+type OptMapEntry = (String, String, String, std::rc::Rc<HashMap<String, String>>);
+
+thread_local! {
+    /// opt_map の控え。描画のたびに設定の文字列を読み直さない
+    static OPT_MAPS: std::cell::RefCell<Vec<OptMapEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// parse_map を HashMap にしたもの（同じキーは先に書いた方）
+fn parse_map_table(s: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (k, v) in parse_map(s) {
+        map.entry(k).or_insert(v);
+    }
+    map
 }
 
 /// "#rrggbb" を色にする
@@ -235,6 +254,24 @@ const BADGES: &[(u64, &str, crate::i18n::Tr)] = &[
 ];
 
 impl App {
+    /// プラグインの「ID=値; …」形式の設定を読んだ表。文字列が前と同じなら読み直さない
+    /// （EditRoles などは行ごと・ロールごとに引くので、毎回読むと重い）
+    pub fn opt_map(&self, plugin: &str, key: &str) -> std::rc::Rc<HashMap<String, String>> {
+        let raw = self.plugins.opt_str(plugin, key);
+        OPT_MAPS.with(|maps| {
+            let mut maps = maps.borrow_mut();
+            if let Some(i) = maps.iter().position(|(p, k, _, _)| p == plugin && k == key) {
+                if maps[i].2 == raw {
+                    return maps[i].3.clone();
+                }
+                maps.swap_remove(i);
+            }
+            let table = std::rc::Rc::new(parse_map_table(&raw));
+            maps.push((plugin.to_owned(), key.to_owned(), raw, table.clone()));
+            table
+        })
+    }
+
     /// RISCORD_GUILD_INFO（READY から）・GUILD_CREATE・GUILD_UPDATE・メンバーの出入り
     pub fn on_guild_info_event(&mut self, t: &str, d: &serde_json::Value) {
         let read = |g: &serde_json::Value, info: &mut GuildInfo| {
@@ -258,6 +295,12 @@ impl App {
                 if let Some(v) = g[key].as_u64().or_else(|| g["properties"][key].as_u64()) {
                     *slot = v as u8;
                 }
+            }
+            if let Some(v) = g["default_message_notifications"]
+                .as_u64()
+                .or_else(|| g["properties"]["default_message_notifications"].as_u64())
+            {
+                info.default_notifications = Some(v.min(1) as u8);
             }
         };
         match t {
@@ -302,12 +345,10 @@ impl App {
         if !self.plugins.on("edit-users") {
             return None;
         }
-        let names = self.plugins.opt_str("edit-users", "names");
-        parse_map(&names)
-            .into_iter()
-            .find(|(k, _)| k == user_id)
-            .map(|(_, v)| v)
+        self.opt_map("edit-users", "names")
+            .get(user_id)
             .filter(|v| !v.is_empty())
+            .cloned()
     }
 
     /// EditUsers の色。MoreRoleColors は呼ぶ側でロールの色を使う
@@ -315,11 +356,9 @@ impl App {
         if !self.plugins.on("edit-users") {
             return None;
         }
-        let colors = self.plugins.opt_str("edit-users", "colors");
-        parse_map(&colors)
-            .into_iter()
-            .find(|(k, _)| k == user_id)
-            .and_then(|(_, v)| parse_color(&v))
+        self.opt_map("edit-users", "colors")
+            .get(user_id)
+            .and_then(|v| parse_color(v))
     }
 
     /// 表示する名前（EditUsers を反映）
@@ -331,27 +370,34 @@ impl App {
     /// EditRoles: ロールの名前と色（手元だけ）
     pub fn bd_role(&self, role: &Role) -> (String, u32) {
         if self.plugins.on("edit-roles") {
-            let list = self.plugins.opt_str("edit-roles", "roles");
-            if let Some((_, v)) = parse_map(&list).into_iter().find(|(k, _)| *k == role.id) {
-                let (name, color) = match v.split_once('|') {
-                    Some((n, c)) => (n.trim().to_owned(), c.trim().to_owned()),
-                    None if v.starts_with('#') => (String::new(), v),
-                    None => (v, String::new()),
-                };
-                let color = parse_color(&color)
-                    .map(|c| ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32)
-                    .unwrap_or(role.color);
-                let name = if name.is_empty() {
-                    role.name.clone()
-                } else {
-                    name
-                };
-                return (name, color);
-            }
+            return role_style(role, &self.opt_map("edit-roles", "roles"));
         }
         (role.name.clone(), role.color)
     }
+}
 
+/// EditRoles の表から、ロールの名前と色
+fn role_style(role: &Role, table: &HashMap<String, String>) -> (String, u32) {
+    let Some(v) = table.get(&role.id).cloned() else {
+        return (role.name.clone(), role.color);
+    };
+    let (name, color) = match v.split_once('|') {
+        Some((n, c)) => (n.trim().to_owned(), c.trim().to_owned()),
+        None if v.starts_with('#') => (String::new(), v),
+        None => (v, String::new()),
+    };
+    let color = parse_color(&color)
+        .map(|c| ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32)
+        .unwrap_or(role.color);
+    let name = if name.is_empty() {
+        role.name.clone()
+    } else {
+        name
+    };
+    (name, color)
+}
+
+impl App {
     /// メンバーの一番上のロール（色が付いていなくても）
     fn top_role<'a>(&'a self, member: &Member, guild: &str) -> Option<&'a Role> {
         self.roles
@@ -373,13 +419,17 @@ impl App {
         }
         if self.plugins.on("edit-roles") {
             let (member, guild) = (member?, guild?);
-            let role = self
+            // 設定の表はロールごとではなく1回だけ引く
+            let table = self.opt_map("edit-roles", "roles");
+            let (_, color) = self
                 .roles
                 .get(guild)?
                 .iter()
-                .filter(|r| member.roles.contains(&r.id) && self.bd_role(r).1 != 0)
-                .max_by_key(|r| r.position)?;
-            return Some(rgb(self.bd_role(role).1));
+                .filter(|r| member.roles.contains(&r.id))
+                .map(|r| (r.position, role_style(r, &table).1))
+                .filter(|(_, color)| *color != 0)
+                .max_by_key(|(position, _)| *position)?;
+            return Some(rgb(color));
         }
         None
     }
@@ -530,11 +580,10 @@ impl App {
             }
         }
         if p.on("timezones") {
-            let list = p.opt_str("timezones", "zones");
-            if let Some(off) = parse_map(&list)
-                .into_iter()
-                .find(|(k, _)| *k == user.id)
-                .and_then(|(_, v)| parse_offset(&v))
+            if let Some(off) = self
+                .opt_map("timezones", "zones")
+                .get(&user.id)
+                .and_then(|v| parse_offset(v))
             {
                 if let Some(t) = chrono::TimeDelta::try_seconds(off)
                     .and_then(|d| chrono::Utc::now().checked_add_signed(d))
@@ -593,10 +642,9 @@ impl App {
     /// BetterChatNames と EditChannels を反映したチャンネル名
     pub fn channel_label(&self, channel_id: &str, name: &str) -> String {
         if self.plugins.on("edit-channels") {
-            let list = self.plugins.opt_str("edit-channels", "names");
-            if let Some((_, v)) = parse_map(&list).into_iter().find(|(k, _)| k == channel_id) {
+            if let Some(v) = self.opt_map("edit-channels", "names").get(channel_id) {
                 if !v.is_empty() {
-                    return v;
+                    return v.clone();
                 }
             }
         }
@@ -717,10 +765,9 @@ impl App {
     /// EditServers: サーバー名（手元だけ）
     pub fn guild_label(&self, guild_id: &str, name: &str) -> String {
         if self.plugins.on("edit-servers") {
-            let list = self.plugins.opt_str("edit-servers", "names");
-            if let Some((_, v)) = parse_map(&list).into_iter().find(|(k, _)| k == guild_id) {
+            if let Some(v) = self.opt_map("edit-servers", "names").get(guild_id) {
                 if !v.is_empty() {
-                    return v;
+                    return v.clone();
                 }
             }
         }

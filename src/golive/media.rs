@@ -85,9 +85,7 @@ mod platform {
         fd: OwnedFd,
         node: u32,
         pub size: Option<(i32, i32)>,
-        session: Option<
-            ashpd::desktop::Session<'static, ashpd::desktop::screencast::Screencast<'static>>,
-        >,
+        session: Option<ashpd::desktop::Session<ashpd::desktop::screencast::Screencast>>,
     }
 
     impl Drop for Source {
@@ -105,8 +103,11 @@ mod platform {
 
     /// 共有する画面を選んでもらう（ポータルのダイアログが出る）
     pub async fn pick_source() -> Result<Source, String> {
-        use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
-        use ashpd::desktop::PersistMode;
+        use ashpd::desktop::screencast::{
+            CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+            StartCastOptions,
+        };
+        use ashpd::desktop::{CreateSessionOptions, PersistMode};
         let err = |e: ashpd::Error| match e {
             ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => tr!(
                 "画面の選択が取り消されました",
@@ -121,7 +122,10 @@ mod platform {
             ),
         };
         let proxy = Screencast::new().await.map_err(err)?;
-        let session = proxy.create_session().await.map_err(err)?;
+        let session = proxy
+            .create_session(CreateSessionOptions::default())
+            .await
+            .map_err(err)?;
         let cursor = match proxy.available_cursor_modes().await {
             Ok(m) if m.contains(CursorMode::Embedded) => CursorMode::Embedded,
             _ => CursorMode::Hidden,
@@ -133,16 +137,16 @@ mod platform {
         proxy
             .select_sources(
                 &session,
-                cursor,
-                types & (SourceType::Monitor | SourceType::Window),
-                false,
-                None,
-                PersistMode::DoNot,
+                SelectSourcesOptions::default()
+                    .set_cursor_mode(cursor)
+                    .set_sources(types & (SourceType::Monitor | SourceType::Window))
+                    .set_multiple(false)
+                    .set_persist_mode(PersistMode::DoNot),
             )
             .await
             .map_err(err)?;
         let streams = proxy
-            .start(&session, None)
+            .start(&session, None, StartCastOptions::default())
             .await
             .map_err(err)?
             .response()
@@ -154,7 +158,10 @@ mod platform {
         ))?;
         let node = stream.pipe_wire_node_id();
         let size = stream.size();
-        let fd = proxy.open_pipe_wire_remote(&session).await.map_err(err)?;
+        let fd = proxy
+            .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+            .await
+            .map_err(err)?;
         Ok(Source {
             fd,
             node,

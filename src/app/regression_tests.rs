@@ -553,6 +553,57 @@ fn unread_guilds_matches_per_guild_scan() {
 }
 
 #[test]
+fn muted_unread_does_not_mark_the_server() {
+    let mut app = App::default();
+    app.read_state.unread.insert("c1".into(), Some("g1".into()));
+    app.read_state.unread.insert("c2".into(), Some("g2".into()));
+    app.read_state.unread.insert("d1".into(), None);
+    let mut g1 = GuildSettings::default();
+    g1.muted_channels.insert("c1".into());
+    app.guild_settings.insert("g1".into(), g1);
+    app.guild_settings.insert(
+        "g2".into(),
+        GuildSettings {
+            muted: true,
+            ..Default::default()
+        },
+    );
+    let mut dm = GuildSettings::default();
+    dm.muted_channels.insert("d1".into());
+    app.guild_settings.insert(DM_SETTINGS_KEY.into(), dm);
+    assert!(app.unread_guilds().is_empty());
+    // 期限の切れたミュートは解けている
+    let g2 = app.guild_settings.get_mut("g2").unwrap();
+    g2.mute_end = Some(chrono::Utc::now() - chrono::Duration::minutes(1));
+    assert!(app.unread_guilds().contains(&Some("g2")));
+}
+
+#[test]
+fn notification_level_uses_overrides_and_server_default() {
+    let mut app = App::default();
+    let (s, _) = GuildSettings::parse(&serde_json::json!({
+        "guild_id": "g", "message_notifications": 3,
+        "channel_overrides": [
+            { "channel_id": "all", "message_notifications": 0, "muted": false },
+            { "channel_id": "none", "message_notifications": 2, "muted": false },
+            { "channel_id": "keep", "message_notifications": 3, "muted": false },
+        ]
+    }))
+    .map(|(g, s)| (s, g))
+    .unwrap();
+    app.guild_settings.insert("g".into(), s);
+    assert_eq!(app.notification_level("g", "all"), 0);
+    assert_eq!(app.notification_level("g", "none"), 2);
+    // 上書きなし・サーバーの既定が分からない → @メンションのみ
+    assert_eq!(app.notification_level("g", "keep"), 1);
+    app.guild_info
+        .entry("g".into())
+        .or_default()
+        .default_notifications = Some(0);
+    assert_eq!(app.notification_level("g", "keep"), 0);
+}
+
+#[test]
 fn emoji_split() {
     let v = split_emoji("hi <:pog:123> and <a:dance:456>!<bad> <@789>");
     let k: Vec<String> = v
@@ -984,14 +1035,25 @@ fn mentions_are_shown_by_name() {
         "<#77> へ <@5> <@!5> <@&3> <#88> <:e:1> <a> 1 < 2",
         &m,
         &channels,
+        &HashMap::new(),
         &roles,
     );
     assert_eq!(
         got,
         "#雑談 へ @太郎 @太郎 @管理者 #不明なチャンネル <:e:1> <a> 1 < 2"
     );
+    // スレッドへのリンクも名前にする
+    let mut threads = HashMap::new();
+    let th: Channel =
+        serde_json::from_value(serde_json::json!({ "id": "88", "name": "相談スレ", "type": 11 }))
+            .unwrap();
+    threads.insert("g".to_string(), vec![th]);
+    assert_eq!(
+        resolve_mentions("<#88>", &m, &channels, &threads, &roles),
+        "#相談スレ"
+    );
     assert!(matches!(
-        resolve_mentions("普通の文", &m, &channels, &roles),
+        resolve_mentions("普通の文", &m, &channels, &HashMap::new(), &roles),
         std::borrow::Cow::Borrowed(_)
     ));
 }
@@ -1302,11 +1364,13 @@ fn message_revision_advances_only_on_message_changes() {
     let (tx, ev) = std::sync::mpsc::channel();
     let (cmd, _rx) = tokio::sync::mpsc::unbounded_channel();
     app.backend = Some(Backend { cmd, ev });
-    let r0 = app.msg_rev;
-    tx.send(Event::Status("接続済み".into())).unwrap();
+    let r0 = app.channel_rev("c");
+    tx.send(Event::Status(crate::net::STATUS_CONNECTED.into()))
+        .unwrap();
     app.poll();
     assert_eq!(
-        app.msg_rev, r0,
+        app.channel_rev("c"),
+        r0,
         "unrelated events must keep the cached row keys"
     );
     tx.send(Event::MessageUpdate {
@@ -1319,7 +1383,8 @@ fn message_revision_advances_only_on_message_changes() {
     })
     .unwrap();
     app.poll();
-    let r1 = app.msg_rev;
+    let r1 = app.channel_rev("c");
+    let other = app.channel_rev("other");
     assert_ne!(r1, r0);
     tx.send(Event::MessageDelete {
         channel_id: "c".into(),
@@ -1327,11 +1392,13 @@ fn message_revision_advances_only_on_message_changes() {
     })
     .unwrap();
     app.poll();
-    assert_ne!(app.msg_rev, r1);
+    assert_ne!(app.channel_rev("c"), r1);
+    // ほかのチャンネルの行は作り直さない
+    assert_eq!(app.channel_rev("other"), other);
     // 作り直した App でも前の番号に戻らない（ウィンドウ側のキャッシュが古い目印を使わないように）
     let mut fresh = App::default();
-    fresh.bump_msgs();
-    assert!(fresh.msg_rev > app.msg_rev);
+    fresh.bump_channel("c");
+    assert!(fresh.channel_rev("c") > app.channel_rev("c"));
 }
 
 /// @自分・@everyone・自分のロールへのメンションを数え、見ているチャンネル・自分の発言・DM 以外の普通の発言は数えない
@@ -2378,7 +2445,7 @@ fn channel_mentions_prefer_own_guild_then_fall_back() {
     let mut channels = HashMap::new();
     channels.insert("g1".to_string(), vec![ch("10", "一般")]);
     channels.insert("g2".to_string(), vec![ch("20", "よそ")]);
-    let got = resolve_mentions("<#10> <#20> <#30>", &m, &channels, &[]);
+    let got = resolve_mentions("<#10> <#20> <#30>", &m, &channels, &HashMap::new(), &[]);
     assert_eq!(got, "#一般 #よそ #不明なチャンネル");
 }
 
@@ -2706,6 +2773,131 @@ fn stale_message_ack_keeps_unread_and_manual_ack_finds_thread_guild() {
         serde_json::json!({"channel_id": "t", "message_id": "1", "manual": true}),
     );
     assert_eq!(app.read_state.unread.get("t"), Some(&Some("g".to_string())));
+}
+
+#[test]
+fn scrolling_back_past_the_cap_keeps_the_rows_being_read() {
+    let mut app = bench_app(MAX_HISTORY);
+    let (tx, ev) = std::sync::mpsc::channel();
+    let (cmd, _rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    app.history.entry("c".into()).or_default().pending = Some("100000".into());
+    let older: Vec<Message> = (0..10)
+        .map(|i| {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("{}", 90000 + i), "channel_id": "c",
+                "author": { "id": "1", "username": "u" },
+                "content": "old", "timestamp": "2026-11-01T09:00:00+00:00"
+            }))
+            .unwrap()
+        })
+        .collect();
+    tx.send(Event::OlderMessages {
+        channel_id: "c".into(),
+        before: "100000".into(),
+        messages: Some(older),
+    })
+    .unwrap();
+    app.poll();
+    let list = &app.messages["c"];
+    assert_eq!(list.len(), MAX_HISTORY);
+    assert_eq!(list[0].id, "90000", "読み足した古い行は残る");
+    assert!(
+        app.is_detached("c"),
+        "新しい側を落としたので最新とつながっていない"
+    );
+    // 新着が来ても、読んでいる古い側は消えない
+    let mut m = list[0].clone();
+    m.id = "200000".into();
+    m.author.id = "2".into();
+    tx.send(Event::MessageCreate(m)).unwrap();
+    app.poll();
+    assert_eq!(app.messages["c"][0].id, "90000");
+}
+
+#[test]
+fn channel_events_during_list_load_are_kept() {
+    let mut app = App::default();
+    let (tx, ev) = std::sync::mpsc::channel();
+    let (cmd, _rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    let ch = |id: &str, last: Option<&str>| -> Channel {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "type": 0, "guild_id": "g", "position": 0, "last_message_id": last
+        }))
+        .unwrap()
+    };
+    app.channels.insert("g".into(), vec![ch("a", Some("500"))]);
+    app.request_guild_channels("g".into());
+    // 一覧の応答より後に作られたチャンネル
+    app.on_guild_channel_event(
+        "CHANNEL_CREATE",
+        &serde_json::json!({ "id": "b", "type": 0, "guild_id": "g", "position": 1 }),
+    );
+    // 応答は古い: b がなく、a の最新メッセージも古い
+    tx.send(Event::GuildChannels("g".into(), vec![ch("a", Some("400"))]))
+        .unwrap();
+    app.poll();
+    let list = &app.channels["g"];
+    assert!(
+        list.iter().any(|c| c.id == "b"),
+        "読み込み中に作られたチャンネルを残す"
+    );
+    assert_eq!(
+        list.iter()
+            .find(|c| c.id == "a")
+            .unwrap()
+            .last_message_id
+            .as_deref(),
+        Some("500")
+    );
+    assert!(app.channel_events_while_loading.is_empty());
+}
+
+#[test]
+fn bulk_delete_and_many_reactions_apply_to_loaded_messages() {
+    let mut app = bench_app(4);
+    app.me = Some(serde_json::from_value(serde_json::json!({"id":"me","username":"me"})).unwrap());
+    app.on_gateway_event(
+        "MESSAGE_DELETE_BULK",
+        serde_json::json!({"channel_id": "c", "ids": ["100000", "100002"]}),
+    );
+    let ids: Vec<&str> = app.messages["c"].iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["100001", "100003"]);
+    app.on_gateway_event(
+        "MESSAGE_REACTION_ADD_MANY",
+        serde_json::json!({
+            "channel_id": "c", "message_id": "100001",
+            "reactions": [{ "emoji": { "id": null, "name": "👍" }, "users": ["1", "me", "2"] }]
+        }),
+    );
+    let r = &app.messages["c"][0].reactions;
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].count, 3);
+    assert!(r[0].me);
+}
+
+#[test]
+fn ack_after_latest_message_was_deleted_clears_unread() {
+    let mut app = bench_app(3);
+    app.sel_channel = None;
+    let ch: Channel = serde_json::from_value(
+        serde_json::json!({"id": "c", "type": 0, "last_message_id": "100002"}),
+    )
+    .unwrap();
+    app.channels.insert("g".into(), vec![ch]);
+    app.read_state.unread.insert("c".into(), Some("g".into()));
+    // 最新のメッセージが消され、別端末がその一つ前まで読んだ
+    app.on_message_delete("c", "100002");
+    app.on_gateway_event(
+        "MESSAGE_ACK",
+        serde_json::json!({"channel_id": "c", "message_id": "100001"}),
+    );
+    assert!(!app.read_state.unread.contains_key("c"));
+    assert_eq!(
+        app.channels["g"][0].last_message_id.as_deref(),
+        Some("100001")
+    );
 }
 
 #[test]

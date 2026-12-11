@@ -367,7 +367,8 @@ impl App {
                 Some((end, animated, name, id)) if animated || !current.contains(&id) => {
                     let ext = if animated { "gif" } else { "webp" };
                     out.push_str(&format!(
-                        "https://cdn.discordapp.com/emojis/{id}.{ext}?size={size}&quality=lossless&name={name}"
+                        "{}&quality=lossless&name={name}",
+                        crate::app::emoji_cdn_url(id, ext, Some(size))
                     ));
                     rest = &tail[end + 1..];
                 }

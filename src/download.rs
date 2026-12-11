@@ -105,6 +105,19 @@ pub fn start(url: String, filename: String, kind: Kind, waker: Waker) -> Receive
     rx
 }
 
+/// 1 つのダウンロードの上限。Discord の添付（最大 500MB）より十分大きく、終わらない応答でディスクを埋めない
+const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+/// 1 つのダウンロードにかけてよい時間（少しずつ届き続ける応答で終わらないのを防ぐ）
+const MAX_DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
+
+fn too_large(what: &str) -> String {
+    tr!(
+        "{what}が大きすぎるため保存をやめました",
+        "Stopped saving: the {what} is too large",
+        "{what}过大，已停止保存",
+    )
+}
+
 /// what = 保存するものの呼び名（「動画」「画像」。失敗したときのお知らせに使う）
 async fn download_to(url: &str, destination: &Path, what: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| {
@@ -153,6 +166,13 @@ async fn download_to(url: &str, destination: &Path, what: &str) -> Result<(), St
                 e.status().map(|s| s.as_u16()).unwrap_or(0)
             )
         })?;
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_DOWNLOAD_BYTES)
+    {
+        return Err(too_large(what));
+    }
+    let started = std::time::Instant::now();
     let parent = destination.parent().ok_or(tr!(
         "保存先が無効です",
         "Invalid save location",
@@ -192,6 +212,7 @@ async fn download_to(url: &str, destination: &Path, what: &str) -> Result<(), St
         "无法创建临时文件"
     ))?;
     let result = async {
+        let mut total: u64 = 0;
         while let Some(chunk) = response.chunk().await.map_err(|_| {
             tr!(
                 "{what}のダウンロードが途中で失敗しました",
@@ -199,6 +220,17 @@ async fn download_to(url: &str, destination: &Path, what: &str) -> Result<(), St
                 "{what}下载中途失败",
             )
         })? {
+            total += chunk.len() as u64;
+            if total > MAX_DOWNLOAD_BYTES {
+                return Err(too_large(what));
+            }
+            if started.elapsed() > MAX_DOWNLOAD_TIME {
+                return Err(tr!(
+                    "{what}のダウンロードに時間がかかりすぎたためやめました",
+                    "Stopped: the {what} download took too long",
+                    "{what}下载耗时过长，已停止",
+                ));
+            }
             file.write_all(&chunk).map_err(|_| {
                 tr!(
                     "{what}を保存できませんでした",

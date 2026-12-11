@@ -580,6 +580,9 @@ pub fn preview_rich(content: &str, revealed: bool) -> Rich {
     r
 }
 
+/// 本文でメンションしている人の（表示名, ID）
+pub type Mentions = Rc<[(String, String)]>;
+
 /// 埋め込みの本文。URL・[文字](URL) の伏せリンクと、文中の記法（太字・`コード` など）を解釈する。
 /// スポイラーは revealed になるまで塗りつぶし、押すと on_spoiler を呼ぶ
 /// 本文の1つの文の塊を、文字と絵文字に分けて組み立てたもの（BodyCache に控える）
@@ -1874,7 +1877,8 @@ impl Root {
             .unwrap_or(TEXT());
         let mut rich = FrozenRich::default();
         let body = if !r.content.is_empty() {
-            let content = resolve_mentions(&r.content, r, &self.app.channels, roles);
+            let content =
+                resolve_mentions(&r.content, r, &self.app.channels, &self.app.threads, roles);
             rich = preview_rich_cached(&content, self.revealed.contains(&r.id));
             String::new()
         } else if !r.attachments.is_empty() {
@@ -1969,6 +1973,7 @@ impl Root {
                     names_key: None,
                     blocks: Rc::from([]),
                     texts: Vec::new(),
+                    mentions: None,
                 },
             );
         }
@@ -1981,7 +1986,7 @@ impl Root {
             return c.blocks.clone();
         }
         let pre = self.app.bd_pre_mentions(&c.displayed, m, roles);
-        let content = resolve_mentions(&pre, m, &self.app.channels, roles);
+        let content = resolve_mentions(&pre, m, &self.app.channels, &self.app.threads, roles);
         // メンションの無い本文（多くのメッセージ）はどちらも手を加えず借りたまま返す。
         // それは displayed だけで決まるので、一度解析していれば本文を毎フレームハッシュし直さなくてよい
         // MentionFix などで本文を書き換えたときは、ほかのユーザーの名前（版を数えていない）にもよるので毎回入れ直す
@@ -2013,6 +2018,35 @@ impl Root {
         blocks
     }
 
+    /// 本文でメンションしている人の（表示名, ID）と目印。本文の控え（body_blocks で作る）に作り置きする
+    fn body_mentions(&mut self, m: &Message) -> (Mentions, u64) {
+        if let Some((list, key)) = self.body_cache.get(&m.id).and_then(|c| c.mentions.clone()) {
+            return (list, key);
+        }
+        let list: Mentions = if m.mentions.is_empty() {
+            Rc::from([])
+        } else {
+            m.mentions
+                .iter()
+                .filter(|u| {
+                    m.content.contains(&format!("<@{}>", u.id))
+                        || m.content.contains(&format!("<@!{}>", u.id))
+                })
+                .map(|u| (format!("@{}", u.display()), u.id.clone()))
+                .collect()
+        };
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            list.hash(&mut h);
+            h.finish()
+        };
+        if let Some(c) = self.body_cache.get_mut(&m.id) {
+            c.mentions = Some((list.clone(), key));
+        }
+        (list, key)
+    }
+
     fn inline_content(&mut self, m: &Message, cx: &mut Context<Self>) -> AnyElement {
         let fs = self.app.settings.font_size;
         let blocks = self.body_blocks(m);
@@ -2036,19 +2070,8 @@ impl Root {
             Vec::new()
         };
         let mut code_ix = 0;
-        // 本文で実際にメンションしている人の表示名（文の塊ごとではなく、メッセージにつき1回だけ作る）
-        let mentions: Vec<(String, String)> = if m.mentions.is_empty() {
-            Vec::new()
-        } else {
-            m.mentions
-                .iter()
-                .filter(|u| {
-                    m.content.contains(&format!("<@{}>", u.id))
-                        || m.content.contains(&format!("<@!{}>", u.id))
-                })
-                .map(|u| (format!("@{}", u.display()), u.id.clone()))
-                .collect()
-        };
+        // 本文で実際にメンションしている人の表示名（本文の控えに作り置きし、毎フレームは作らない）
+        let (mentions, mentions_key) = self.body_mentions(m);
         for (i, block) in blocks.iter().enumerate() {
             let item = match block {
                 md::Block::Code(code) if enhance => {
@@ -2133,7 +2156,7 @@ impl Root {
                         &format!("t{}_{i}", m.id),
                         (&m.id, i),
                         spans,
-                        &mentions,
+                        (&mentions, mentions_key),
                         fs,
                         edited && i == last,
                         revealed,
@@ -2194,7 +2217,7 @@ impl Root {
         key: &str,
         slot: (&str, usize),
         spans: &[md::Span],
-        mentions: &[(String, String)],
+        (mentions, mentions_key): (&[(String, String)], u64),
         fs: f32,
         edited: bool,
         revealed: bool,
@@ -2214,7 +2237,7 @@ impl Root {
                 edited,
                 clickable_mentions,
                 color_codes,
-                mentions,
+                mentions_key,
                 (WHITE(), WIDGET(), LINK(), MUTED()),
             )
                 .hash(&mut h);
@@ -2302,9 +2325,10 @@ impl Root {
                             .when(only_emoji, |d| d.mr(z(4.0)))
                             .when(emoji_preview, |d| {
                                 // StickerEmojiPreview: 押した区画（Root）で大きい画像を開く
-                                let big = format!(
-                                    "https://cdn.discordapp.com/emojis/{id}.{}?size=512",
-                                    if animated { "gif" } else { "png" }
+                                let big = crate::app::emoji_cdn_url(
+                                    id,
+                                    if animated { "gif" } else { "png" },
+                                    Some(512),
                                 );
                                 let root = self.this.clone();
                                 d.cursor_pointer().on_click(move |_, window, cx| {

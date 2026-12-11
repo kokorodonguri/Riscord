@@ -671,7 +671,7 @@ impl Root {
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.app.channels.contains_key(&channels_gid) {
-                    this.app.send(Cmd::LoadGuildChannels(channels_gid.clone()));
+                    this.app.request_guild_channels(channels_gid.clone());
                 }
                 this.choosing_channels = true;
                 cx.notify();
@@ -712,7 +712,7 @@ impl Root {
             item(
                 "gm_mute",
                 IconName::BellOff,
-                if set.muted {
+                if set.is_muted() {
                     tr!(
                         "サーバーのミュートを解除",
                         "Unmute Server",
@@ -723,7 +723,11 @@ impl Root {
                 },
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                let muted = this.app.guild_settings.get(&g1).is_some_and(|s| s.muted);
+                let muted = this
+                    .app
+                    .guild_settings
+                    .get(&g1)
+                    .is_some_and(|s| s.is_muted());
                 this.app.set_guild_settings(&g1, Some(!muted), None);
                 cx.notify();
             })),

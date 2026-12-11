@@ -1052,7 +1052,7 @@ impl App {
                     };
                     self.show_toast(toast);
                     if let Some(guild) = channel_guild {
-                        self.send(Cmd::LoadGuildChannels(guild));
+                        self.request_guild_channels(guild);
                     }
                     self.reload_role_admin();
                 }

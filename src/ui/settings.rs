@@ -991,15 +991,14 @@ impl Root {
         let mut s = section(2, tr!("別のアカウント", "Other Accounts", "其他账号")).child(
             text(tr!("「横に並べる」で、このウィンドウを左右に分けて2つのアカウントを同時に使えます。別のウィンドウで開くこともできます。どれも同時にログインしたまま使え、通話にもそれぞれ入れます。", "\"Side by side\" splits this window so you can use two accounts at once. You can also open one in a separate window. All of them stay logged in at the same time and can each join calls.", "使用“并排显示”可将此窗口左右分开，同时使用两个账号。也可以在单独的窗口中打开。所有账号都能同时保持登录，并可各自加入通话。"), 15.0, MUTED()).mb(z(16.0)),
         );
-        let names: Vec<Option<String>> = std::iter::once(None)
-            .chain(profile::list().into_iter().map(Some))
-            .collect();
-        for name in names {
+        for entry in profile::rows() {
+            let name = entry.name;
             let here = name == current;
             let beside = self.other.as_ref() == Some(&name);
-            let running = here || beside || profile::is_running(name.as_deref());
+            let running = here || beside || entry.running;
             let title = profile::label(name.as_deref());
-            let who = profile::account_name(name.as_deref())
+            let who = entry
+                .account
                 .unwrap_or_else(|| tr!("未ログイン", "Not logged in", "未登录").into());
             let state = if here {
                 tr!("この区画", "This pane", "此区域")

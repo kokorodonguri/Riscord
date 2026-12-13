@@ -116,13 +116,15 @@
   <section aria-labelledby="features">
     <h2 id="features">主な機能</h2>
     <div class="grid">
-      <div class="card"><h3>チャット</h3><p>サーバー・チャンネル・DM でのメッセージの送受信、返信・編集・削除。画像や GIF、スタンプ、埋め込みも表示します。</p></div>
-      <div class="card"><h3>ボイス通話</h3><p>ボイスチャンネルや DM 通話に参加。マイク・出力デバイス、ノイズ抑制、プッシュトゥトーク、サウンドボードに対応しています。</p></div>
+      <div class="card"><h3>チャット</h3><p>サーバー・チャンネル・DM でのメッセージの送受信、返信・編集・削除・リアクション。画像やスタンプ、埋め込みを表示し、GIF も再生します。サーバー参加メッセージには、スタンプを送るボタンで挨拶できます。</p></div>
+      <div class="card"><h3>探す・整理する</h3><p>メッセージ検索、クイックスイッチャー、ピン留め、スレッド、フォーラム、投票に対応。サイドバーに出すチャンネルは、サーバーごとに選べます。</p></div>
+      <div class="card"><h3>ボイス通話</h3><p>ボイスチャンネルや DM 通話に参加。マイク・出力デバイス、ノイズ抑制、プッシュトゥトーク、サウンドボードに対応しています。ボイスチャンネルにいるメンバーの名前も表示します。</p></div>
       <div class="card"><h3>画面共有</h3><p>Linux では画面共有の配信と視聴ができます（xdg-desktop-portal と GStreamer が必要です）。Windows・macOS 版では使えません。</p></div>
       <div class="card"><h3>プラグイン</h3><p>長文の自動分割、自動翻訳、ダブルクリックで返信、チャンネルタブなど、約 110 個を同梱。Lua で自作することもできます。</p></div>
       <div class="card"><h3>複数アカウント</h3><p>複数のアカウントに同時にログインし、分割表示や別ウィンドウで並べて使えます。</p></div>
       <div class="card"><h3>QR コードでログイン</h3><p>スマホの Discord アプリで読み取るだけ。メールアドレスとパスワード（二段階認証対応）でもログインできます。</p></div>
       <div class="card"><h3>テーマ</h3><p>配色・背景画像・フォントを TOML ファイルで自由に変更。保存するとすぐ反映されます。</p></div>
+      <div class="card"><h3>サーバー管理</h3><p>権限に応じて、チャンネル・ロール・招待・メンバーなどをアプリ内で管理できます。</p></div>
       <div class="card"><h3>プロフィール編集</h3><p>表示名・代名詞・アバター・自己紹介をアプリ内で変更できます。</p></div>
       <div class="card"><h3>表示言語と対応 OS</h3><p>日本語・英語・簡体字中国語を選べます。デスクトップ版は Linux・Windows・macOS に対応しています。</p></div>
       <div class="card"><h3>自動更新</h3><p>Windows・Linux 版は新しいリリースを自動で確認し、署名を確かめてから更新します。公開鍵を組み込まずにソースからビルドした版は更新しません。環境変数 <code>RISCORD_NO_UPDATE</code> を設定すると確認を止められます。複数アカウントのときは、メインアカウントのウィンドウだけが更新します。macOS 版は手動で入れ替えてください。</p></div>
@@ -145,14 +147,14 @@
     <ul class="news">
       <li><strong>Windows：</strong>コード署名をしていないため、初回起動時に「Windows によって PC が保護されました」と表示されることがあります。「詳細情報」から「実行」を選んでください。</li>
       <li><strong>macOS：</strong>署名・公証をしていないため、初回起動時に「システム設定 → プライバシーとセキュリティ」で起動を許可してください。画面共有と添付動画の再生には対応していません。</li>
-      <li><strong>Linux：</strong>実行権限を付けてから起動します。ALSA・Vulkan・GStreamer などのライブラリが必要です。ファイル選択には <code>xdg-desktop-portal</code> と、デスクトップ環境に合ったバックエンドが必要です。</li>
+      <li><strong>Linux：</strong>実行権限を付けてから起動します。ALSA・Vulkan・GStreamer などのライブラリが必要です。ファイル選択には <code>xdg-desktop-portal</code> と、デスクトップ環境に合ったバックエンドが必要です。画面共有には、さらに GStreamer の H.264 エンコーダー・デコーダーが必要です。</li>
     </ul>
     <p><a class="btn primary" href="https://github.com/kokorodonguri/Riscord/releases/latest">最新版をダウンロード</a></p>
   </section>
 
   <section aria-labelledby="build">
     <h2 id="build">ソースからビルド</h2>
-    <p>Rust と Cargo、CMake が必要です。Linux では ALSA・Vulkan・GStreamer などの開発ライブラリも必要です。</p>
+    <p>Rust（1.92 以上）と Cargo、CMake が必要です。Linux では ALSA・Vulkan・GStreamer などの開発ライブラリも必要です。</p>
 <pre><code>git clone https://github.com/kokorodonguri/Riscord.git
 cd Riscord
 cargo run --release --locked</code></pre>

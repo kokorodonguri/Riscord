@@ -936,9 +936,105 @@ pub struct Message {
     /// 1 << 6 = 自分だけに見えている（コマンドの結果など）
     #[serde(default)]
     pub flags: u64,
+    /// ボタン・選択メニューなど（components）
+    #[serde(default)]
+    pub components: Vec<Component>,
+    /// アプリ（ボット）が送ったメッセージのアプリ ID。ボタンを押すときに使う
+    #[serde(default)]
+    pub application_id: Option<String>,
     /// MessageLogger の記録（削除済み・編集前の本文）。Discord からは来ない
     #[serde(skip)]
     pub log: Option<Box<LogMark>>,
+}
+
+/// メッセージの部品（components）。1 = 横に並べる行、2 = ボタン、3/5/6/7/8 = 選択メニュー、
+/// 9 = セクション、10 = 文字、17 = コンテナ（Components V2）。知らない種類は飛ばす
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash, PartialEq)]
+pub struct Component {
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+    /// ボタンの色。1 青 / 2 灰 / 3 緑 / 4 赤 / 5 リンク / 6 プレミアム
+    #[serde(default)]
+    pub style: Option<u8>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub emoji: Option<ReactionEmoji>,
+    /// リンクボタンの行き先
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub custom_id: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    /// 選択メニューの空欄に出す文字
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    /// 文字（type 10）の中身
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub components: Vec<Component>,
+    /// セクションの右側（ボタンなど）
+    #[serde(default)]
+    pub accessory: Option<Box<Component>>,
+}
+
+/// 画面に出す部品のまとまり
+#[derive(Debug, PartialEq)]
+pub enum ComponentBlock<'a> {
+    Text(&'a str),
+    /// 横に並べるボタン・選択メニュー
+    Row(Vec<&'a Component>),
+}
+
+impl Component {
+    pub const LINK: u8 = 5;
+
+    pub fn is_button(&self) -> bool {
+        self.kind == 2
+    }
+
+    pub fn is_select(&self) -> bool {
+        matches!(self.kind, 3 | 5 | 6 | 7 | 8)
+    }
+
+    /// 入れ子（コンテナ・セクション）を開いて、上から順に文字とボタンの行にする
+    pub fn blocks(list: &[Component]) -> Vec<ComponentBlock<'_>> {
+        fn walk<'a>(list: &'a [Component], out: &mut Vec<ComponentBlock<'a>>) {
+            for c in list {
+                match c.kind {
+                    1 => {
+                        let row: Vec<&Component> = c
+                            .components
+                            .iter()
+                            .filter(|x| x.is_button() || x.is_select())
+                            .collect();
+                        if !row.is_empty() {
+                            out.push(ComponentBlock::Row(row));
+                        }
+                    }
+                    10 => {
+                        if let Some(t) = c.content.as_deref().filter(|t| !t.is_empty()) {
+                            out.push(ComponentBlock::Text(t));
+                        }
+                    }
+                    9 | 17 => {
+                        walk(&c.components, out);
+                        if let Some(a) = c.accessory.as_deref().filter(|a| a.is_button()) {
+                            out.push(ComponentBlock::Row(vec![a]));
+                        }
+                    }
+                    // 行の外に置かれたボタン（古い形）
+                    2 => out.push(ComponentBlock::Row(vec![c])),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(list, &mut out);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -986,6 +1082,8 @@ pub struct MessageEdit {
     pub poll: Option<Option<Poll>>,
     pub flags: Option<u64>,
     pub edited_timestamp: Option<String>,
+    /// ボタンの変更（押せなくした・消したなど）
+    pub components: Option<Vec<Component>>,
 }
 
 impl MessageEdit {
@@ -1011,6 +1109,7 @@ impl MessageEdit {
             }),
             flags: get(d, "flags"),
             edited_timestamp: get(d, "edited_timestamp"),
+            components: get(d, "components"),
         };
         let any = e.mentions.is_some()
             || e.mention_roles.is_some()
@@ -1018,7 +1117,8 @@ impl MessageEdit {
             || e.attachments.is_some()
             || e.poll.is_some()
             || e.flags.is_some()
-            || e.edited_timestamp.is_some();
+            || e.edited_timestamp.is_some()
+            || e.components.is_some();
         any.then(|| Box::new(e))
     }
 
@@ -1043,6 +1143,9 @@ impl MessageEdit {
         }
         if let Some(v) = &self.edited_timestamp {
             m.edited_timestamp = Some(v.clone());
+        }
+        if let Some(v) = &self.components {
+            m.components = v.clone();
         }
     }
 }

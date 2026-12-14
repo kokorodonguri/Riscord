@@ -1176,6 +1176,9 @@ impl Root {
                         .child(self.media_or_collapsed(m, cx)),
                 );
             }
+            if let Some(c) = self.components_view(m, cx) {
+                row = row.child(div().pl(z(text_x)).pr(z(16.0)).child(c));
+            }
             if let Some(r) = self.reactions_row(m, cx) {
                 row = row.child(div().pl(z(text_x)).pr(z(16.0)).child(r));
             }
@@ -1285,6 +1288,7 @@ impl Root {
             content = content.child(self.forwarded_snapshots(m, cx));
             content = content.children(self.peek_cards(m, cx));
             content = content.child(self.media_or_collapsed(m, cx));
+            content = content.children(self.components_view(m, cx));
             if let Some(r) = self.reactions_row(m, cx) {
                 content = content.child(r);
             }
@@ -2356,6 +2360,155 @@ impl Root {
             ));
         }
         row
+    }
+
+    /// ボット・アプリのボタンや選択メニュー（components）と、Components V2 の文字
+    fn components_view(&mut self, m: &Message, cx: &mut Context<Self>) -> Option<Div> {
+        let blocks = model::Component::blocks(&m.components);
+        if blocks.is_empty() {
+            return None;
+        }
+        let reveal_key = format!("components:{}", m.id);
+        let revealed = self.revealed.contains(&reveal_key);
+        let on_spoiler: SpoilerFn = {
+            let root = cx.entity().downgrade();
+            Rc::new(move |_, cx| {
+                let _ = root.update(cx, |this, cx| {
+                    this.revealed.insert(reveal_key.clone());
+                    cx.notify();
+                });
+            })
+        };
+        let mut col = div().flex().flex_col().gap(z(6.0)).pt(z(4.0));
+        for (bi, block) in blocks.into_iter().enumerate() {
+            match block {
+                model::ComponentBlock::Text(t) => {
+                    col = col.child(embed_text(
+                        SharedString::from(format!("ct{}_{bi}", m.id)),
+                        t,
+                        15.0,
+                        TEXT(),
+                        revealed,
+                        &on_spoiler,
+                    ));
+                }
+                model::ComponentBlock::Row(row) => {
+                    let mut r = div().flex().flex_wrap().gap(z(8.0));
+                    for (ci, c) in row.into_iter().enumerate() {
+                        r = r.child(self.component_button(
+                            m,
+                            c,
+                            &format!("{}_{bi}_{ci}", m.id),
+                            cx,
+                        ));
+                    }
+                    col = col.child(r);
+                }
+            }
+        }
+        Some(col)
+    }
+
+    /// ボタン1つ（選択メニューは中身を選べないので、押せない枠だけ出す）
+    fn component_button(
+        &mut self,
+        m: &Message,
+        c: &model::Component,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let link = c.style == Some(model::Component::LINK);
+        let face: Option<AnyElement> = c.emoji.as_ref().map(|e| match &e.id {
+            Some(id) => {
+                let url = emoji_url(self.app.cdn(), id, e.animated);
+                self.note_image(&url);
+                let d = div().size(z(18.0)).flex_none();
+                match imgs::get(&url) {
+                    Img::Ready(i) => d
+                        .child(img(i).id("img").size_full().object_fit(ObjectFit::Contain))
+                        .into_any_element(),
+                    _ => d.into_any_element(),
+                }
+            }
+            None => text(e.name.clone().unwrap_or_default(), 15.0, WHITE()).into_any_element(),
+        });
+        if c.is_select() {
+            let label = c
+                .placeholder
+                .clone()
+                .unwrap_or_else(|| tr!("選択してください", "Make a selection", "请选择").into());
+            return div()
+                .id(SharedString::from(format!("cs{key}")))
+                .h(z(36.0))
+                .min_w(z(240.0))
+                .px(z(12.0))
+                .rounded(z(4.0))
+                .bg(WIDGET())
+                .border_1()
+                .border_color(BORDER())
+                .flex()
+                .items_center()
+                .justify_between()
+                .tooltip(tip(tr!(
+                    "選択メニューにはまだ対応していません",
+                    "Select menus aren't supported yet",
+                    "暂不支持选择菜单"
+                )))
+                .child(text(label, 14.0, MUTED()).truncate())
+                .child(text("▾", 14.0, MUTED()))
+                .into_any_element();
+        }
+        let (bg, hover) = match c.style.unwrap_or(2) {
+            1 => (BLURPLE(), BLURPLE().gamma_multiply(0.85)),
+            3 => (GREEN(), GREEN().gamma_multiply(0.85)),
+            4 => (RED(), RED().gamma_multiply(0.85)),
+            _ => (WIDGET(), BORDER()),
+        };
+        let disabled = c.disabled;
+        let mut b = div()
+            .id(SharedString::from(format!("cb{key}")))
+            .h(z(32.0))
+            .px(z(16.0))
+            .rounded(z(8.0))
+            .bg(bg)
+            .flex()
+            .items_center()
+            .gap(z(6.0))
+            .children(face)
+            .children(
+                c.label
+                    .clone()
+                    .filter(|l| !l.is_empty())
+                    .map(|l| medium(l, 14.0, WHITE())),
+            )
+            .when(link, |d| d.child(text("↗", 13.0, WHITE())));
+        if disabled {
+            return b.opacity(0.5).cursor_not_allowed().into_any_element();
+        }
+        b = b.cursor_pointer().hover(move |s| s.bg(hover));
+        if link {
+            let Some(url) = c.url.clone() else {
+                return b.into_any_element();
+            };
+            return b
+                .tooltip(tip(url.clone()))
+                .on_click(move |_, _, cx| crate::app::open_link(cx, &url))
+                .into_any_element();
+        }
+        let (cid, mid, c) = (m.channel_id.clone(), m.id.clone(), c.clone());
+        b.on_click(cx.listener(move |this, _, _, cx| {
+            let m = this
+                .app
+                .messages
+                .get(&cid)
+                .and_then(|l| l.iter().find(|x| x.id == mid))
+                .cloned();
+            if let Some(m) = m {
+                this.app.press_component(&m, &c);
+            }
+            cx.notify();
+        }))
+        .into_any_element()
     }
 
     /// メッセージの下に並ぶリアクション。押すと自分の分を付け外しする

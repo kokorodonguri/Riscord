@@ -717,6 +717,45 @@ impl App {
         self.repaint_after(INTERACTION_TIMEOUT);
     }
 
+    /// メッセージのボタンを押す。リンクボタンは呼ぶ側でブラウザを開く
+    pub fn press_component(&mut self, m: &Message, c: &crate::model::Component) {
+        let Some(custom_id) = c.custom_id.clone().filter(|_| !c.disabled) else {
+            return;
+        };
+        let nonce = make_nonce();
+        let guild_id = m
+            .guild_id
+            .clone()
+            .or_else(|| self.guild_of_channel(&m.channel_id));
+        let application_id = m.application_id.as_deref().unwrap_or(&m.author.id);
+        let body = serde_json::json!({
+            "type": 3,
+            "nonce": nonce,
+            "guild_id": guild_id,
+            "channel_id": m.channel_id,
+            "message_flags": m.flags,
+            "message_id": m.id,
+            "application_id": application_id,
+            "session_id": self.session_id,
+            "data": { "component_type": c.kind, "custom_id": custom_id },
+        });
+        let label = c
+            .label
+            .clone()
+            .or_else(|| c.emoji.as_ref().and_then(|e| e.name.clone()))
+            .unwrap_or_else(|| tr!("ボタン", "the button", "按钮").into());
+        self.pending_interactions.insert(
+            nonce,
+            PendingInteraction {
+                channel_id: m.channel_id.clone(),
+                label,
+                at: std::time::Instant::now(),
+            },
+        );
+        self.api(ApiCall::Interaction(body));
+        self.repaint_after(INTERACTION_TIMEOUT);
+    }
+
     /// 毎回の描画で呼ぶ: 候補の問い合わせを送る・返事の来ない実行を知らせる
     pub fn tick_commands(&mut self) {
         let now = std::time::Instant::now();
@@ -858,6 +897,63 @@ mod tests {
                 ] },
             ],
         })
+    }
+
+    #[test]
+    fn pressing_a_bot_button_sends_a_component_interaction() {
+        let (mut app, _tx, mut rx) = harness();
+        let m: Message = serde_json::from_value(serde_json::json!({
+            "id": "m1", "channel_id": "c", "timestamp": "",
+            "author": { "id": "bot1", "username": "bot", "bot": true },
+            "flags": 0,
+            "components": [{ "type": 1, "components": [
+                { "type": 2, "style": 3, "label": "Verify", "custom_id": "verify" },
+                { "type": 2, "style": 5, "label": "Docs", "url": "https://example.com" }
+            ]}]
+        }))
+        .unwrap();
+        let blocks = crate::model::Component::blocks(&m.components);
+        let crate::model::ComponentBlock::Row(row) = &blocks[0] else {
+            panic!("ボタンの行がない")
+        };
+        assert_eq!(row.len(), 2);
+        app.press_component(&m, row[0]);
+        let Cmd::Api {
+            call: ApiCall::Interaction(body),
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("押下を送っていない")
+        };
+        assert_eq!(body["type"], 3);
+        assert_eq!(body["application_id"], "bot1");
+        assert_eq!(body["message_id"], "m1");
+        assert_eq!(body["session_id"], "sess");
+        assert_eq!(body["data"]["custom_id"], "verify");
+        assert_eq!(body["data"]["component_type"], 2);
+        // リンクボタンは送らない（ブラウザで開く）
+        app.press_component(&m, row[1]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn components_v2_text_and_section_buttons_are_shown() {
+        let list: Vec<crate::model::Component> = serde_json::from_value(serde_json::json!([
+            { "type": 17, "components": [
+                { "type": 10, "content": "hello" },
+                { "type": 9, "components": [{ "type": 10, "content": "side" }],
+                  "accessory": { "type": 2, "style": 1, "label": "Go", "custom_id": "go" } },
+                { "type": 14 }
+            ]}
+        ]))
+        .unwrap();
+        let blocks = crate::model::Component::blocks(&list);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], crate::model::ComponentBlock::Text("hello"));
+        assert_eq!(blocks[1], crate::model::ComponentBlock::Text("side"));
+        assert!(
+            matches!(&blocks[2], crate::model::ComponentBlock::Row(r) if r[0].label.as_deref() == Some("Go"))
+        );
     }
 
     fn harness() -> (

@@ -2311,18 +2311,22 @@ fn avatar_and_decoration_urls_resolve_user_and_guild_overrides() {
         "nick": "n", "avatar": "guildav", "avatar_decoration_data": {"asset": "guilddeco"}
     }))
     .unwrap();
+    const C: crate::service::Cdn = crate::service::Cdn::DISCORD;
     // サーバー別のアバターとデコレーションが優先。どちらも静止画で取る
     assert_eq!(
-        member_avatar_url("1", &user, Some(&member)),
+        member_avatar_url(C, "1", &user, Some(&member)),
         "https://cdn.discordapp.com/guilds/1/users/10/avatars/guildav.png?size=80"
     );
-    assert!(decoration_for(&user, Some(&member))
+    assert!(decoration_for(C, &user, Some(&member))
         .unwrap()
         .contains("/avatar-decoration-presets/guilddeco.png"));
     // サーバー別がなければユーザーのもの
-    assert_eq!(member_avatar_url("1", &user, None), user_avatar_url(&user));
+    assert_eq!(
+        member_avatar_url(C, "1", &user, None),
+        user_avatar_url(C, &user)
+    );
     let plain: Member = serde_json::from_value(serde_json::json!({"roles": []})).unwrap();
-    assert!(decoration_for(&user, Some(&plain))
+    assert!(decoration_for(C, &user, Some(&plain))
         .unwrap()
         .contains("a_userdeco.png?size=96&passthrough=false"));
     // URL に入れられない値は使わない
@@ -2331,12 +2335,42 @@ fn avatar_and_decoration_urls_resolve_user_and_guild_overrides() {
     )
     .unwrap();
     assert_eq!(
-        member_avatar_url("1", &user, Some(&bad)),
-        user_avatar_url(&user)
+        member_avatar_url(C, "1", &user, Some(&bad)),
+        user_avatar_url(C, &user)
     );
     let nobody: User =
         serde_json::from_value(serde_json::json!({"id": "11", "username": "x"})).unwrap();
-    assert!(decoration_for(&nobody, Some(&bad)).is_none());
+    assert!(decoration_for(C, &nobody, Some(&bad)).is_none());
+}
+
+#[test]
+fn fluxer_images_use_the_instance_media_host() {
+    let cdn = crate::service::Cdn {
+        media: "https://fluxerusercontent.com",
+        static_cdn: "https://fluxerstatic.com",
+        fluxer: true,
+    };
+    let user: User = serde_json::from_value(
+        serde_json::json!({"id": "10", "username": "u", "avatar": "abc", "avatar_decoration_data": {"asset": "d"}}),
+    )
+    .unwrap();
+    assert_eq!(
+        user_avatar_url(cdn, &user),
+        "https://fluxerusercontent.com/avatars/10/abc.png?size=80"
+    );
+    // Fluxer にデコレーションは無い。既定のアバターは static_cdn の /avatars/{n}.png
+    assert!(decoration_for(cdn, &user, None).is_none());
+    let plain: User =
+        serde_json::from_value(serde_json::json!({"id": "10", "username": "u"})).unwrap();
+    assert!(user_avatar_url(cdn, &plain).starts_with("https://fluxerstatic.com/avatars/"));
+    assert_eq!(
+        emoji_url(cdn, "5", false),
+        "https://fluxerusercontent.com/emojis/5.png?size=64"
+    );
+    assert_eq!(
+        crate::sticker::url(cdn, "7", crate::sticker::GIF),
+        "https://fluxerusercontent.com/stickers/7.gif"
+    );
 }
 
 #[test]

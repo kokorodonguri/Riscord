@@ -43,9 +43,11 @@ impl Api {
     }
 }
 
-const API: &str = "https://discord.com/api/v10";
-/// zlib-stream: READY などの大きいペイロードを圧縮して受け取る（展開は Inflater）
+/// 計測用のテストがつなぐ Discord のゲートウェイ（本番は Service::gateway_url）
+#[cfg(test)]
 const GATEWAY: &str = "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream";
+#[cfg(test)]
+const API: &str = "https://discord.com/api/v10";
 
 /// テキスト・圧縮バイナリのどちらで届いても JSON にする。まだ途中なら None
 #[cfg(test)]
@@ -391,6 +393,7 @@ pub struct MyPresence {
 
 pub fn spawn(
     token: String,
+    service: crate::service::Service,
     status: MyPresence,
     ctx: crate::wake::Waker,
     ctl: Arc<VoiceCtl>,
@@ -412,7 +415,7 @@ pub fn spawn(
                 return tx.send(Event::LoginFailed);
             }
         };
-        rt.block_on(run(token, status, tx, cmd_rx, ctl));
+        rt.block_on(run(token, service, status, tx, cmd_rx, ctl));
     });
     (cmd_tx, ev_rx)
 }
@@ -426,8 +429,10 @@ pub fn io_workers() -> usize {
 
 #[derive(Clone)]
 struct Api {
-    #[cfg(test)]
-    base_url: Option<String>,
+    /// REST の土台（Discord なら https://discord.com/api/v10。テストでは手元のサーバー）
+    base: Arc<str>,
+    /// 画像の置き場所。Fluxer につないでいるか（パスや本文の違いを直して送る）もここで分かる
+    cdn: crate::service::Cdn,
     http: reqwest::Client,
     token: String,
     /// サーバーごとのロール一覧と取得時刻。プロフィールを開くたびの再取得（1往復 約180ms）を省く。
@@ -593,10 +598,7 @@ impl Api {
                 }
             })
             .await??;
-            #[cfg(test)]
-            let base = self.base_url.as_deref().unwrap_or(API);
-            #[cfg(not(test))]
-            let base = API;
+            let base = &*self.base;
             let req = build(
                 self.http
                     .request(method.clone(), format!("{base}{path}"))
@@ -974,6 +976,7 @@ impl GuildLoads {
 
 async fn run(
     token: String,
+    service: crate::service::Service,
     status: MyPresence,
     tx: Tx,
     mut cmd_rx: UnboundedReceiver<Cmd>,
@@ -987,8 +990,8 @@ async fn run(
         }
     };
     let api = Api {
-        #[cfg(test)]
-        base_url: None,
+        base: service.api_base().into(),
+        cdn: service.cdn(),
         http,
         token: token.clone(),
         roles: Default::default(),
@@ -1016,7 +1019,14 @@ async fn run(
     let gateway = {
         use futures_util::FutureExt;
         let tx = tx.clone();
-        let task = gateway_loop(token, tx.clone(), gw_rx, status.clone(), v_tx.clone());
+        let task = gateway_loop(
+            token,
+            service.clone(),
+            tx.clone(),
+            gw_rx,
+            status.clone(),
+            v_tx.clone(),
+        );
         tokio::spawn(async move {
             if std::panic::AssertUnwindSafe(task)
                 .catch_unwind()
@@ -1241,7 +1251,7 @@ async fn run(
                     Ok(())
                 }
                 Cmd::LoadSticker { id, format } => {
-                    let r = load_sticker(&api.http, &id, format)
+                    let r = load_sticker(&api.http, api.cdn, &id, format)
                         .await
                         .map_err(|e| format!("{e:#}"));
                     tx.send(Event::Sticker(id, r));
@@ -1485,13 +1495,14 @@ async fn send_ack(api: &Api, tx: &Tx, channel_id: String, message_id: String) ->
 
 async fn load_sticker(
     http: &reqwest::Client,
+    cdn: crate::service::Cdn,
     id: &str,
     format: u8,
 ) -> Result<crate::sticker::Frames> {
     // 画像と同じく 16 MB まで（それ以上は読み切らずに諦める）
     const STICKER_MAX_BYTES: usize = 16 * 1024 * 1024;
     let mut r = http
-        .get(crate::sticker::url(id, format))
+        .get(crate::sticker::url(cdn, id, format))
         .send()
         .await?
         .error_for_status()?;
@@ -1727,6 +1738,7 @@ const RESUME_URL_ATTEMPTS: u32 = 3;
 
 async fn gateway_loop(
     token: String,
+    service: crate::service::Service,
     tx: Tx,
     mut out: UnboundedReceiver<Value>,
     status: Arc<Mutex<MyPresence>>,
@@ -1746,6 +1758,7 @@ async fn gateway_loop(
         let identifying = session.resumable().is_none();
         let via_resume_url = !identifying && session.resume_url.is_some();
         let end = gateway_once(
+            &service,
             &token,
             &tx,
             &mut out,
@@ -1873,6 +1886,7 @@ use Event::Status;
 
 #[allow(clippy::too_many_arguments)]
 async fn gateway_once(
+    service: &crate::service::Service,
     token: &str,
     tx: &Tx,
     out: &mut UnboundedReceiver<Value>,
@@ -1882,13 +1896,19 @@ async fn gateway_once(
     ready: &mut bool,
     hello: &mut bool,
 ) -> Result<GatewayEnd> {
-    gateway_once_at(GATEWAY, token, tx, out, status, v_tx, session, ready, hello).await
+    let url = service.gateway_url();
+    let fluxer = service.is_fluxer();
+    gateway_once_at(
+        &url, fluxer, token, tx, out, status, v_tx, session, ready, hello,
+    )
+    .await
 }
 
 /// gateway = 最初につなぐ所（テストでは手元のサーバー）
 #[allow(clippy::too_many_arguments)]
 async fn gateway_once_at(
     gateway: &str,
+    fluxer: bool,
     token: &str,
     tx: &Tx,
     out: &mut UnboundedReceiver<Value>,
@@ -3115,7 +3135,8 @@ mod tests {
                 .unwrap();
             });
             let api = Api {
-                base_url: Some(format!("http://{addr}")),
+                base: format!("http://{addr}").into(),
+                cdn: Default::default(),
                 http: reqwest::Client::builder().no_proxy().build().unwrap(),
                 token: "test".into(),
                 roles: Default::default(),
@@ -3168,7 +3189,8 @@ mod tests {
                 .unwrap();
             });
             let api = Api {
-                base_url: Some(format!("http://{addr}")),
+                base: format!("http://{addr}").into(),
+                cdn: Default::default(),
                 http: reqwest::Client::builder().no_proxy().build().unwrap(),
                 token: "test".into(),
                 roles: Default::default(),
@@ -3275,7 +3297,8 @@ mod tests {
             assert!(listener.accept().is_err(), "再試行してはいけない");
         });
         let api = Api {
-            base_url: Some(format!("http://{addr}")),
+            base: format!("http://{addr}").into(),
+            cdn: Default::default(),
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             token: "test".into(),
             roles: Default::default(),
@@ -3751,7 +3774,8 @@ mod tests {
                 .to_string();
         let ua = "Mozilla/5.0 (X11; Linux x86_64) riscord/0.1";
         let plain = Api {
-            base_url: None,
+            base: API.into(),
+            cdn: Default::default(),
             http: reqwest::Client::builder()
                 .user_agent(ua)
                 .no_gzip()
@@ -3763,7 +3787,8 @@ mod tests {
             limits: Default::default(),
         };
         let gzip = Api {
-            base_url: None,
+            base: API.into(),
+            cdn: Default::default(),
             http: reqwest::Client::builder().user_agent(ua).build().unwrap(),
             token,
             roles: Default::default(),
@@ -3897,7 +3922,8 @@ mod tests {
     #[test]
     fn role_cache_expires() {
         let api = Api {
-            base_url: None,
+            base: API.into(),
+            cdn: Default::default(),
             http: reqwest::Client::new(),
             token: String::new(),
             roles: Default::default(),
@@ -3925,7 +3951,8 @@ mod tests {
     #[test]
     fn role_cache_keeps_guilds_separate_and_replaces_entries() {
         let api = Api {
-            base_url: None,
+            base: API.into(),
+            cdn: Default::default(),
             http: reqwest::Client::new(),
             token: String::new(),
             roles: Default::default(),
@@ -4162,6 +4189,7 @@ mod tests {
             let mut hello = false;
             let result = gateway_once_at(
                 &base,
+                false,
                 "tok",
                 &s.tx,
                 &mut out,
@@ -4216,7 +4244,7 @@ mod tests {
             // 1回目: identify して READY を受け、op 7 で「再開」
             let mut ready = false;
             let mut hello = false;
-            let end = gateway_once_at(&base, "tok", &s.tx, &mut out, &status, &s.v_tx, &mut session, &mut ready, &mut hello).await.unwrap();
+            let end = gateway_once_at(&base, false, "tok", &s.tx, &mut out, &status, &s.v_tx, &mut session, &mut ready, &mut hello).await.unwrap();
             assert_eq!(end, GatewayEnd::Resume);
             assert!(ready);
             assert!(hello, "Hello を受けた");
@@ -4224,7 +4252,7 @@ mod tests {
             // 2回目: RESUME を送り、op 9 (false) で「一から」
             let mut ready = false;
             session.resume_url = Some(base.clone());
-            let end = gateway_once_at(&base, "tok", &s.tx, &mut out, &status, &s.v_tx, &mut session, &mut ready, &mut hello).await.unwrap();
+            let end = gateway_once_at(&base, false, "tok", &s.tx, &mut out, &status, &s.v_tx, &mut session, &mut ready, &mut hello).await.unwrap();
             assert_eq!(end, GatewayEnd::Reidentify);
             assert!(ready, "RESUMED でつながった扱い");
             let firsts = server.await.unwrap();

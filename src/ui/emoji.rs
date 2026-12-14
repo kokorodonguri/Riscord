@@ -63,7 +63,7 @@ impl Root {
         match pick {
             Pick::Custom { id, .. } => {
                 // 一覧では動かさない（アニメ絵文字も 1 枚目の画像で出す）
-                let url = emoji_url(id, false);
+                let url = emoji_url(self.app.cdn(), id, false);
                 let face = match imgs::get(&url) {
                     Img::Ready(i) => div()
                         .size(z(size))

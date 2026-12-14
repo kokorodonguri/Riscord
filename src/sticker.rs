@@ -31,12 +31,16 @@ pub struct Frames {
     pub frames: Vec<(Vec<u8>, u32)>,
 }
 
-pub fn url(id: &str, format: u8) -> String {
+pub fn url(cdn: crate::service::Cdn, id: &str, format: u8) -> String {
+    if cdn.fluxer {
+        let ext = if format == GIF { "gif" } else { "png" };
+        return format!("{}/stickers/{id}.{ext}", cdn.media);
+    }
     match format {
-        LOTTIE => format!("https://cdn.discordapp.com/stickers/{id}.json"),
+        LOTTIE => format!("{}/stickers/{id}.json", cdn.media),
         GIF => format!("https://media.discordapp.net/stickers/{id}.gif"),
         // APNGはプロキシを通すと静止画になるのでCDNから原本を取る
-        _ => format!("https://cdn.discordapp.com/stickers/{id}.png"),
+        _ => format!("{}/stickers/{id}.png", cdn.media),
     }
 }
 

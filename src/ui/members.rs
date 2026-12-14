@@ -213,8 +213,8 @@ impl Root {
                 let name = a.shown_name(&user.id, member.display());
                 let mut tags = a.bd_user_tags(&user, Some(member), Some(&gid));
                 tags.retain(|t| t.text != "●");
-                let av_url = member_avatar_url(&gid, &user, Some(member));
-                let deco = decoration_for(&user, Some(member));
+                let av_url = member_avatar_url(self.app.cdn(), &gid, &user, Some(member));
+                let deco = decoration_for(self.app.cdn(), &user, Some(member));
                 let av = with_status(
                     with_decoration(
                         avatar(Some(&av_url), 32.0, &name, 16.0, name_color(&user.id)),
@@ -323,10 +323,7 @@ impl Root {
             .bg(accent)
             .overflow_hidden();
         if let Some(h) = data.as_ref().and_then(|d| d.banner.as_ref()) {
-            let url = format!(
-                "https://cdn.discordapp.com/banners/{}/{}.png?size=600",
-                u.id, h
-            );
+            let url = crate::app::banner_url(self.app.cdn(), &u.id, h);
             if let Some(i) = loaded(&url) {
                 banner = banner.child(img(i).size_full().object_fit(ObjectFit::Cover));
             }
@@ -344,14 +341,14 @@ impl Root {
             .child(with_status(
                 with_decoration(
                     avatar(
-                        Some(&user_avatar_url(u)),
+                        Some(&user_avatar_url(self.app.cdn(), u)),
                         80.0,
                         u.display(),
                         40.0,
                         name_color(&u.id),
                     ),
                     80.0,
-                    decoration_for(u, None).as_deref(),
+                    decoration_for(self.app.cdn(), u, None).as_deref(),
                 ),
                 80.0,
                 &status,
@@ -476,7 +473,7 @@ impl Root {
                     );
                 }
                 Seg::Emoji { name, id, animated } => {
-                    let url = emoji_url(id, animated);
+                    let url = emoji_url(self.app.cdn(), id, animated);
                     let face = match loaded(&url) {
                         Some(im) => div()
                             .size(z(size + 4.0))

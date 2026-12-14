@@ -25,6 +25,7 @@ mod net;
 mod notify;
 mod plugins;
 mod profile;
+mod service;
 mod sound;
 mod sticker;
 mod theme;

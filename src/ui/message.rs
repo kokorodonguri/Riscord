@@ -1207,10 +1207,10 @@ impl Root {
                     .into_any_element()
             } else {
                 let url = match self.app.sel_guild.as_deref() {
-                    Some(g) => member_avatar_url(g, &m.author, m.member.as_ref()),
-                    None => user_avatar_url(&m.author),
+                    Some(g) => member_avatar_url(self.app.cdn(), g, &m.author, m.member.as_ref()),
+                    None => user_avatar_url(self.app.cdn(), &m.author),
                 };
-                let deco = decoration_for(&m.author, m.member.as_ref());
+                let deco = decoration_for(self.app.cdn(), &m.author, m.member.as_ref());
                 let author = author.clone();
                 with_decoration(
                     priority_avatar(
@@ -1890,8 +1890,8 @@ impl Root {
         };
         let author = r.author.clone();
         let reply_av = match self.app.sel_guild.as_deref() {
-            Some(g) => member_avatar_url(g, &r.author, r.member.as_ref()),
-            None => user_avatar_url(&r.author),
+            Some(g) => member_avatar_url(self.app.cdn(), g, &r.author, r.member.as_ref()),
+            None => user_avatar_url(self.app.cdn(), &r.author),
         };
         row.child(avatar(
             Some(&reply_av),
@@ -2309,7 +2309,7 @@ impl Root {
                 }
                 TextPiece::Emoji { name, id, animated } => {
                     let animated = *animated;
-                    let url = emoji_url(id, animated);
+                    let url = emoji_url(self.app.cdn(), id, animated);
                     let face = match imgs::get(&url) {
                         Img::Ready(img_) => div().size(z(size)).child(
                             img(img_)
@@ -2326,6 +2326,7 @@ impl Root {
                             .when(emoji_preview, |d| {
                                 // StickerEmojiPreview: 押した区画（Root）で大きい画像を開く
                                 let big = crate::app::emoji_cdn_url(
+                                    self.app.cdn(),
                                     id,
                                     if animated { "gif" } else { "png" },
                                     Some(512),
@@ -2367,7 +2368,7 @@ impl Root {
             let name = r.emoji.name.clone().unwrap_or_default();
             let face: AnyElement = match &r.emoji.id {
                 Some(id) => {
-                    let url = emoji_url(id, r.emoji.animated);
+                    let url = emoji_url(self.app.cdn(), id, r.emoji.animated);
                     self.note_image(&url);
                     let d = div().size(z(18.0));
                     match imgs::get(&url) {

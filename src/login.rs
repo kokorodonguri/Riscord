@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const API: &str = "https://discord.com/api/v9";
 const REMOTE_AUTH: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) riscord/0.1";
+pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) riscord/0.1";
 
 pub enum LoginEvent {
     /// QR コードにする URL（https://discord.com/ra/…）

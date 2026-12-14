@@ -736,7 +736,13 @@ impl Root {
         // 左: アイコン（DM は相手）＋名前＋トピック
         let mut left = div().flex_1().min_w_0().flex().items_center().gap(z(6.0));
         if a.sel_guild.is_none() {
-            let av = avatar(dm_icon_url(c).as_deref(), 24.0, cname, 12.0, BLURPLE());
+            let av = avatar(
+                dm_icon_url(self.app.cdn(), c).as_deref(),
+                24.0,
+                cname,
+                12.0,
+                BLURPLE(),
+            );
             left = left.child(if c.recipients.len() == 1 {
                 let stt = a
                     .presences
@@ -1158,6 +1164,7 @@ impl Root {
                     div()
                         .relative()
                         .child(speaking_avatar(
+                            a.cdn(),
                             u.as_ref(),
                             id,
                             80.0,

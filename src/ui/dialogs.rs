@@ -441,7 +441,7 @@ impl Root {
         let name = ch
             .map(|c| c.dm_label())
             .unwrap_or_else(|| tr!("不明", "Unknown", "未知").into());
-        let url = ch.and_then(dm_icon_url);
+        let url = ch.and_then(|c| dm_icon_url(a.cdn(), c));
         let (c1, c2) = (cid.clone(), cid.clone());
         let ring = div()
             .absolute()

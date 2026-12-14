@@ -57,6 +57,46 @@ pub fn token_owner(token: &str) -> Option<String> {
     (!id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
+/// そのプロファイルのトークンの持ち主。Discord のトークンはそれ自体から分かる。
+/// Fluxer のトークン（flx_…）には ID が入っていないので、ログインしたときに覚えた組（remember_owner）を見る
+pub fn owner_for(profile: Option<&str>, token: &str) -> Option<String> {
+    token_owner(token).or_else(|| remembered_owner(profile, token))
+}
+
+fn owner_path(profile: Option<&str>) -> PathBuf {
+    crate::profile::account_dir(profile).join("owner")
+}
+
+/// トークンそのものは書かず、ハッシュと持ち主の ID の組だけを書く
+fn token_hash(token: &str) -> String {
+    use sha2::Digest as _;
+    hex(&sha2::Sha256::digest(token.trim().as_bytes()))
+}
+
+/// このトークンの持ち主を覚える（次の起動で控えを出すため）
+pub fn remember_owner(profile: Option<&str>, token: &str, user_id: &str) {
+    if user_id.is_empty() || !user_id.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let p = owner_path(profile);
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    if let Err(e) = std::fs::write(&p, format!("{} {user_id}", token_hash(token))) {
+        eprintln!("アカウントの持ち主を記録できませんでした: {e}");
+    }
+}
+
+/// ログアウトしたら持ち主の記録も消す
+pub fn forget_owner(profile: Option<&str>) {
+    let _ = std::fs::remove_file(owner_path(profile));
+}
+
+fn remembered_owner(profile: Option<&str>, token: &str) -> Option<String> {
+    let text = std::fs::read_to_string(owner_path(profile)).ok()?;
+    let (hash, id) = text.trim().split_once(' ')?;
+    (hash == token_hash(token) && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| id.to_string())
+}
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -71,7 +111,7 @@ pub fn load(profile: Option<&str>, token: &str) -> Option<Snapshot> {
             return None;
         }
     };
-    let owner = token_owner(token)?;
+    let owner = owner_for(profile, token)?;
     (s.version == VERSION && s.owner == owner && s.me.as_ref().is_some_and(|m| m.id == owner))
         .then_some(s)
 }

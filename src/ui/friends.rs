@@ -268,7 +268,7 @@ impl Root {
                                         .cursor_pointer()
                                         .child(with_status(
                                             avatar(
-                                                Some(&user_avatar_url(&user)),
+                                                Some(&user_avatar_url(this.app.cdn(), &user)),
                                                 36.0,
                                                 user.display(),
                                                 18.0,

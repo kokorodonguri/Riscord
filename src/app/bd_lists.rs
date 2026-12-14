@@ -449,7 +449,7 @@ impl App {
         self.friend_code_request = None;
         match result.as_ref().ok().and_then(|v| v["code"].as_str()) {
             Some(code) => {
-                let link = format!("https://discord.gg/{code}");
+                let link = self.service.invite_url(code);
                 self.clipboard_out = Some(link.clone());
                 self.info_dialog = Some((
                     "FriendCodes".into(),

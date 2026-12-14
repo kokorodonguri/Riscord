@@ -2,6 +2,7 @@
 //! （app.rs から分けたもの。App の外のただの関数と型）
 
 use super::*;
+use crate::service::Cdn;
 
 pub fn local_dt(ts: &str) -> Option<DateTime<Local>> {
     DateTime::parse_from_rfc3339(ts)
@@ -67,18 +68,19 @@ fn icon_ext(hash: &str, size: u32) -> (&'static str, u32) {
     (ext, if ICON_HIRES.load(Relaxed) { 512 } else { size })
 }
 
-pub fn user_avatar_url(u: &User) -> String {
+pub fn user_avatar_url(cdn: Cdn, u: &User) -> String {
     match &u.avatar {
         Some(h) => {
             let (ext, size) = icon_ext(h, 80);
-            format!(
-                "https://cdn.discordapp.com/avatars/{}/{}.{ext}?size={size}",
-                u.id, h
-            )
+            format!("{}/avatars/{}/{}.{ext}?size={size}", cdn.media, u.id, h)
         }
         None => {
             let n = u.id.parse::<u64>().map(|i| (i >> 22) % 6).unwrap_or(0);
-            format!("https://cdn.discordapp.com/embed/avatars/{n}.png")
+            if cdn.fluxer {
+                format!("{}/avatars/{n}.png", cdn.static_cdn)
+            } else {
+                format!("{}/embed/avatars/{n}.png", cdn.media)
+            }
         }
     }
 }
@@ -90,52 +92,56 @@ fn cdn_hash(h: &str) -> Option<&str> {
 }
 
 /// サーバー別のアバター。なければユーザーのアバター（動くアバターも軽くするため静止画で取る）
-pub fn member_avatar_url(guild_id: &str, user: &User, member: Option<&Member>) -> String {
+pub fn member_avatar_url(cdn: Cdn, guild_id: &str, user: &User, member: Option<&Member>) -> String {
     match member.and_then(|m| m.avatar.as_deref()).and_then(cdn_hash) {
         Some(h) => {
             let (ext, size) = icon_ext(h, 80);
             format!(
-                "https://cdn.discordapp.com/guilds/{guild_id}/users/{}/avatars/{h}.{ext}?size={size}",
-                user.id
+                "{}/guilds/{guild_id}/users/{}/avatars/{h}.{ext}?size={size}",
+                cdn.media, user.id
             )
         }
-        None => user_avatar_url(user),
+        None => user_avatar_url(cdn, user),
     }
 }
 
 /// アバターデコレーションの画像（静止画。動く版は CPU とメモリを使うので取らない）
-pub fn decoration_url(asset: &str) -> Option<String> {
+pub fn decoration_url(cdn: Cdn, asset: &str) -> Option<String> {
+    // Fluxer にはアバターデコレーションが無い
+    if cdn.fluxer {
+        return None;
+    }
     cdn_hash(asset).map(|a| {
-        format!("https://cdn.discordapp.com/avatar-decoration-presets/{a}.png?size=96&passthrough=false")
-    })
-}
-
-/// メンバー（サーバー別 → ユーザー）か、ユーザーのデコレーション
-pub fn decoration_for(user: &User, member: Option<&Member>) -> Option<String> {
-    member
-        .and_then(Member::decoration_asset)
-        .or_else(|| user.decoration_asset())
-        .and_then(decoration_url)
-}
-
-pub fn guild_icon_url(g: &Guild) -> Option<String> {
-    g.icon.as_ref().map(|h| {
-        let (ext, size) = icon_ext(h, 96);
         format!(
-            "https://cdn.discordapp.com/icons/{}/{}.{ext}?size={size}",
-            g.id, h
+            "{}/avatar-decoration-presets/{a}.png?size=96&passthrough=false",
+            cdn.media
         )
     })
 }
 
-pub fn dm_icon_url(c: &Channel) -> Option<String> {
+/// メンバー（サーバー別 → ユーザー）か、ユーザーのデコレーション
+pub fn decoration_for(cdn: Cdn, user: &User, member: Option<&Member>) -> Option<String> {
+    member
+        .and_then(Member::decoration_asset)
+        .or_else(|| user.decoration_asset())
+        .and_then(|a| decoration_url(cdn, a))
+}
+
+pub fn guild_icon_url(cdn: Cdn, g: &Guild) -> Option<String> {
+    g.icon.as_ref().map(|h| {
+        let (ext, size) = icon_ext(h, 96);
+        format!("{}/icons/{}/{}.{ext}?size={size}", cdn.media, g.id, h)
+    })
+}
+
+pub fn dm_icon_url(cdn: Cdn, c: &Channel) -> Option<String> {
     if let Some(h) = &c.icon {
         Some(format!(
-            "https://cdn.discordapp.com/channel-icons/{}/{}.png?size=80",
-            c.id, h
+            "{}/channel-icons/{}/{}.png?size=80",
+            cdn.media, c.id, h
         ))
     } else if c.recipients.len() == 1 {
-        Some(user_avatar_url(&c.recipients[0]))
+        Some(user_avatar_url(cdn, &c.recipients[0]))
     } else {
         None
     }
@@ -284,21 +290,26 @@ pub fn parse_emoji(t: &str) -> Option<(usize, Seg<'_>)> {
     (ok_name && ok_id).then_some((end + 1, Seg::Emoji { name, id, animated }))
 }
 
-pub fn emoji_url(id: &str, animated: bool) -> String {
+pub fn emoji_url(cdn: Cdn, id: &str, animated: bool) -> String {
     // GIFは末尾が .gif でないとアニメ再生されないので、サイズ指定を付けない
     if animated {
-        emoji_cdn_url(id, "gif", None)
+        emoji_cdn_url(cdn, id, "gif", None)
     } else {
-        emoji_cdn_url(id, "png", Some(64))
+        emoji_cdn_url(cdn, id, "png", Some(64))
     }
 }
 
 /// カスタム絵文字の CDN の URL（拡張子とサイズを選ぶ）。URL の組み立てはここにまとめる
-pub fn emoji_cdn_url(id: &str, ext: &str, size: Option<u32>) -> String {
+pub fn emoji_cdn_url(cdn: Cdn, id: &str, ext: &str, size: Option<u32>) -> String {
     match size {
-        Some(size) => format!("https://cdn.discordapp.com/emojis/{id}.{ext}?size={size}"),
-        None => format!("https://cdn.discordapp.com/emojis/{id}.{ext}"),
+        Some(size) => format!("{}/emojis/{id}.{ext}?size={size}", cdn.media),
+        None => format!("{}/emojis/{id}.{ext}", cdn.media),
     }
+}
+
+/// プロフィールのバナー画像
+pub fn banner_url(cdn: Cdn, user_id: &str, hash: &str) -> String {
+    format!("{}/banners/{user_id}/{hash}.png?size=600", cdn.media)
 }
 
 /// 本文の <#id>・<@id>・<@!id>・<@&id> を本家と同じく「#チャンネル名」「@名前」「@ロール名」にする（ID のまま見せない）

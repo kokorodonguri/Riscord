@@ -835,6 +835,8 @@ pub struct App {
     pub token_owner: Option<String>,
     /// このアカウントのプロファイル（None は既定）。トークン・設定・控えの置き場所が決まる
     pub profile: Option<String>,
+    /// つなぐ先（Discord か Fluxer か）。プロファイルの service.json から読む
+    pub service: crate::service::Service,
     /// 最後に控えを書いた時刻と中身の目印（変わっていなければ書かない）
     pub cache_saved: Option<(std::time::Instant, u64)>,
     /// 控えを出したまま接続できなかったとき、この時刻にもう一度つなぐ
@@ -967,7 +969,7 @@ impl App {
         // 保存済みのトークンがこのアカウントのものであるときだけ（保存していないなら書かない）
         if self
             .load_token()
-            .and_then(|t| cache::token_owner(&t))
+            .and_then(|t| cache::owner_for(self.profile.as_deref(), &t))
             .as_ref()
             != Some(owner)
         {
@@ -1130,6 +1132,7 @@ impl App {
         plugins.end_session();
         let message_log = std::mem::take(&mut self.message_log);
         let profile = self.profile.take();
+        let service = std::mem::take(&mut self.service);
         *self = App {
             waker,
             screen_w,
@@ -1141,6 +1144,7 @@ impl App {
             plugins,
             message_log,
             profile,
+            service,
             ..Default::default()
         };
     }
@@ -1150,7 +1154,13 @@ impl App {
         self.message_log.path = crate::message_log::path_for(profile.as_deref());
         self.plugins.data_root =
             crate::profile::account_dir(profile.as_deref()).join("plugin-data");
+        self.service = crate::service::load(profile.as_deref());
         self.profile = profile;
+    }
+
+    /// 画像の URL を組み立てる先（このアカウントのサービスのもの）
+    pub fn cdn(&self) -> crate::service::Cdn {
+        self.service.cdn()
     }
 
     pub fn token_path(&self) -> PathBuf {
@@ -1184,6 +1194,7 @@ impl App {
         self.apply_voice_settings();
         let (cmd, ev) = net::spawn(
             token,
+            self.service.clone(),
             net::MyPresence {
                 status: self.settings.status.clone(),
                 activity: self.settings.show_activity,
@@ -1204,7 +1215,7 @@ impl App {
 
     /// トークンでつなぐ（控えのハッシュ用に覚えておく）
     pub fn start(&mut self, token: String) {
-        self.token_owner = cache::token_owner(&token);
+        self.token_owner = cache::owner_for(self.profile.as_deref(), &token);
         self.connect(token);
     }
 
@@ -1501,6 +1512,7 @@ impl App {
     pub fn logout(&mut self) {
         self.send(Cmd::LeaveVoice);
         let _ = std::fs::remove_file(self.token_path());
+        cache::forget_owner(self.profile.as_deref());
         if let Err(e) = self.message_log.discard() {
             eprintln!("メッセージの記録を削除できませんでした: {e}");
         }
@@ -1866,6 +1878,8 @@ impl App {
                 }
                 Event::Me(u) => {
                     self.login_failures = 0;
+                    // 保存してあるトークンが、今つないだアカウントのものか（今入れたものを保存した・保存済みのものでつないだ）
+                    let saved_is_current = self.token_input.is_empty() || self.remember;
                     if self.remember && !self.token_input.is_empty() {
                         if let Err(e) = save_token(self.profile.as_deref(), self.token_input.trim())
                         {
@@ -1874,6 +1888,13 @@ impl App {
                         }
                     }
                     self.token_input.clear();
+                    // トークンから持ち主が分からない（Fluxer）なら、ここで覚えて控えを書けるようにする
+                    if self.token_owner.is_none() && saved_is_current {
+                        if let Some(t) = self.load_token() {
+                            cache::remember_owner(self.profile.as_deref(), &t, &u.id);
+                            self.token_owner = Some(u.id.clone());
+                        }
+                    }
                     // 別アカウントの一覧に名前を出すため、プロファイルのフォルダに覚えておく
                     crate::profile::remember_account(self.profile.as_deref(), u.display());
                     // 前に別のアカウントでログインしていたら、そのアカウントの削除・編集の記録を捨てる
@@ -3208,7 +3229,7 @@ impl App {
         match call {
             A::CreateInvite { .. } => {
                 if let Some(code) = v["code"].as_str() {
-                    self.clipboard_out = Some(format!("https://discord.gg/{code}"));
+                    self.clipboard_out = Some(self.service.invite_url(code));
                     self.show_toast(tr!(
                         "招待リンクをコピーしました",
                         "Invite link copied",

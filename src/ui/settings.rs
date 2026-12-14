@@ -620,7 +620,7 @@ impl Root {
                     .pl(z(4.0))
                     .mb(z(16.0))
                     .child(avatar(
-                        Some(&user_avatar_url(me)),
+                        Some(&user_avatar_url(self.app.cdn(), me)),
                         48.0,
                         me.display(),
                         24.0,
@@ -3025,6 +3025,7 @@ impl Root {
             .flex_col()
             .child(text(tr!("プレビュー", "Preview", "预览"), 13.0, MUTED()).mb(z(6.0)))
             .child(profile_preview(
+                self.app.cdn(),
                 &me,
                 draft,
                 if wide { 300.0 } else { col_w.min(340.0) },
@@ -3150,7 +3151,12 @@ impl Root {
 }
 
 /// 編集中の内容で描くプロフィールカード
-fn profile_preview(me: &crate::model::User, draft: &ProfileDraft, w: f32) -> Div {
+fn profile_preview(
+    cdn: crate::service::Cdn,
+    me: &crate::model::User,
+    draft: &ProfileDraft,
+    w: f32,
+) -> Div {
     let name = Some(draft.fields[0].trim())
         .filter(|n| !n.is_empty())
         .unwrap_or(&me.username)
@@ -3165,7 +3171,13 @@ fn profile_preview(me: &crate::model::User, draft: &ProfileDraft, w: f32) -> Div
             )
         }
         Some(AvatarEdit::Remove) => avatar(None, 80.0, &name, 40.0, BLURPLE()),
-        None => avatar(Some(&user_avatar_url(me)), 80.0, &name, 40.0, BLURPLE()),
+        None => avatar(
+            Some(&user_avatar_url(cdn, me)),
+            80.0,
+            &name,
+            40.0,
+            BLURPLE(),
+        ),
     };
     let mut info = div()
         .px(z(16.0))

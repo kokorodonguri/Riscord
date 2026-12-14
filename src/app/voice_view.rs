@@ -44,8 +44,8 @@ pub struct VoiceView {
     invite_gen: u64,
 }
 
-pub fn invite_link(code: &str) -> String {
-    format!("https://discord.gg/{code}")
+pub fn invite_link(service: &crate::service::Service, code: &str) -> String {
+    service.invite_url(code)
 }
 
 impl App {
@@ -115,7 +115,7 @@ impl App {
         let Some(code) = self.voice_view.invite.as_ref().and_then(|i| i.code.clone()) else {
             return;
         };
-        self.clipboard_out = Some(invite_link(&code));
+        self.clipboard_out = Some(invite_link(&self.service, &code));
         self.show_toast(tr!(
             "招待リンクをコピーしました",
             "Invite link copied",
@@ -137,7 +137,7 @@ impl App {
         let generation = inv.generation;
         let id = self.api(net::ApiCall::SendMessage {
             channel_id: dm_channel_id.to_string(),
-            body: serde_json::json!({ "content": invite_link(&code) }),
+            body: serde_json::json!({ "content": invite_link(&self.service, &code) }),
         });
         self.voice_view
             .pending

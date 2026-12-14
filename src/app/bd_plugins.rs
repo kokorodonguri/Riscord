@@ -368,7 +368,7 @@ impl App {
                     let ext = if animated { "gif" } else { "webp" };
                     out.push_str(&format!(
                         "{}&quality=lossless&name={name}",
-                        crate::app::emoji_cdn_url(id, ext, Some(size))
+                        crate::app::emoji_cdn_url(self.cdn(), id, ext, Some(size))
                     ));
                     rest = &tail[end + 1..];
                 }

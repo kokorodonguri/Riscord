@@ -195,7 +195,12 @@ impl Root {
                 .guilds
                 .iter()
                 .find(|x| &x.id == g)
-                .map(|x| (a.guild_label(&x.id, &x.name), guild_icon_url(x)))
+                .map(|x| {
+                    (
+                        a.guild_label(&x.id, &x.name),
+                        guild_icon_url(self.app.cdn(), x),
+                    )
+                })
                 .unwrap_or_default(),
         };
         let place_icon = if a.sel_guild.is_none() {
@@ -461,7 +466,7 @@ impl Root {
                     true,
                     n,
                     &c.dm_label(),
-                    dm_icon_url(c).as_deref(),
+                    dm_icon_url(self.app.cdn(), c).as_deref(),
                     true,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -709,7 +714,7 @@ impl Root {
                 }
             };
             let sel = a.sel_guild.as_deref() == Some(&g.id);
-            let url = guild_icon_url(g);
+            let url = guild_icon_url(self.app.cdn(), g);
             let gid = g.id.clone();
             let gid2 = gid.clone();
             let gid3 = gid.clone();
@@ -994,6 +999,7 @@ impl Root {
                                                 .pb(px(1.0))
                                                 .child(
                                                     dm_row(
+                                                        a.cdn(),
                                                         c,
                                                         sel,
                                                         a.read_state.unread.contains_key(&c.id),
@@ -1294,6 +1300,7 @@ impl Root {
                 let mut extra = a.voice_row_info(v.guild_id.as_deref(), &v.user_id, u.as_ref());
                 extra.name = Some(a.voice_name(v, u.as_ref()));
                 let mut row = voice_member_row(
+                    a.cdn(),
                     u.as_ref(),
                     &v.user_id,
                     a.is_speaking(&v.user_id),
@@ -1699,7 +1706,7 @@ impl Root {
                     }))
                     .child(with_status(
                         avatar(
-                            Some(&user_avatar_url(me)),
+                            Some(&user_avatar_url(self.app.cdn(), me)),
                             32.0,
                             me.display(),
                             16.0,
@@ -1881,10 +1888,22 @@ impl Root {
 }
 
 /// DM の行（相手のアイコン・状態・名前・アクティビティ）
-fn dm_row(c: &Channel, selected: bool, unread: bool, presence: Option<&Presence>) -> Stateful<Div> {
+fn dm_row(
+    cdn: crate::service::Cdn,
+    c: &Channel,
+    selected: bool,
+    unread: bool,
+    presence: Option<&Presence>,
+) -> Stateful<Div> {
     let label = c.dm_label();
     let one_to_one = c.recipients.len() == 1;
-    let av = avatar(dm_icon_url(c).as_deref(), 32.0, &label, 16.0, BLURPLE());
+    let av = avatar(
+        dm_icon_url(cdn, c).as_deref(),
+        32.0,
+        &label,
+        16.0,
+        BLURPLE(),
+    );
     // 1対1のDMだけ相手の状態を出す（情報が無ければオフライン扱い）
     let av = if one_to_one {
         with_status(
@@ -1935,8 +1954,14 @@ fn dm_row(c: &Channel, selected: bool, unread: bool, presence: Option<&Presence>
 }
 
 /// 話しているときの緑の輪付きアバター
-pub fn speaking_avatar(u: Option<&User>, fallback: &str, size: f32, speaking: bool) -> Div {
-    let url = u.map(user_avatar_url);
+pub fn speaking_avatar(
+    cdn: crate::service::Cdn,
+    u: Option<&User>,
+    fallback: &str,
+    size: f32,
+    speaking: bool,
+) -> Div {
+    let url = u.map(|u| user_avatar_url(cdn, u));
     let name = u.map(|u| u.display()).unwrap_or(fallback);
     let av = avatar(url.as_deref(), size, name, size / 2.0, BLURPLE());
     let w = (size * 0.06).max(2.0);
@@ -1956,6 +1981,7 @@ static WIDE_RAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// ボイスチャンネル内の参加者の行
 fn voice_member_row(
+    cdn: crate::service::Cdn,
     u: Option<&User>,
     id: &str,
     speaking: bool,
@@ -1990,7 +2016,7 @@ fn voice_member_row(
         .items_center()
         .gap(z(8.0))
         .hover(|s| s.bg(HOVER()))
-        .child(speaking_avatar(u, id, 22.0, speaking))
+        .child(speaking_avatar(cdn, u, id, 22.0, speaking))
         .child(
             line(
                 name,

@@ -1217,10 +1217,7 @@ impl Root {
             .bg(color)
             .overflow_hidden();
         if let Some(h) = data.as_ref().and_then(|d| d.banner.as_ref()) {
-            if let Some(i) = loaded(&format!(
-                "https://cdn.discordapp.com/banners/{}/{}.png?size=600",
-                user.id, h
-            )) {
+            if let Some(i) = loaded(&crate::app::banner_url(self.app.cdn(), &user.id, h)) {
                 banner = banner.child(img(i).size_full().object_fit(ObjectFit::Cover));
             }
         }
@@ -1244,14 +1241,14 @@ impl Root {
                         .find(|m| m.user.as_ref().is_some_and(|u| u.id == user.id))
                 });
                 let av_url = match pp.guild_id.as_deref() {
-                    Some(g) => member_avatar_url(g, &user, member),
-                    None => user_avatar_url(&user),
+                    Some(g) => member_avatar_url(self.app.cdn(), g, &user, member),
+                    None => user_avatar_url(self.app.cdn(), &user),
                 };
                 with_status(
                     with_decoration(
                         avatar(Some(&av_url), 80.0, user.display(), 40.0, BLURPLE()),
                         80.0,
-                        decoration_for(&user, member).as_deref(),
+                        decoration_for(self.app.cdn(), &user, member).as_deref(),
                     ),
                     80.0,
                     &status,

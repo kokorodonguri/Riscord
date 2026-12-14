@@ -347,6 +347,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let a = &self.app;
+        let cdn = a.cdn();
         let me = a.me.as_ref().map(|m| m.id.as_str());
         let faces: Vec<Face> = a
             .voice_members(cid)
@@ -453,7 +454,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(speaking_avatar(f.user.as_ref(), &f.id, av, f.speaking))
+                .child(speaking_avatar(cdn, f.user.as_ref(), &f.id, av, f.speaking))
                 .child(tag);
             if f.live {
                 tile = tile.child(
@@ -802,7 +803,7 @@ impl Root {
         let width = (a.screen_w - 32.0).clamp(0.0, 460.0);
         let list_h = (self.pane_h - 300.0).clamp(80.0, 320.0);
         let (cname, gname) = a.voice_place(Some(&inv.guild_id), &inv.channel_id);
-        let link = inv.code.as_deref().map(invite_link);
+        let link = inv.code.as_deref().map(|c| invite_link(&a.service, c));
         let mut content = card(SIDEBAR(), BORDER(), 8.0)
             .w(z(width))
             .p(z(16.0))
@@ -918,9 +919,15 @@ impl Root {
         for (i, dm) in a.dms.iter().take(50).enumerate() {
             let label = dm.dm_label();
             let av = match dm.recipients.as_slice() {
-                [u] => avatar(Some(&user_avatar_url(u)), 28.0, &label, 14.0, BLURPLE()),
+                [u] => avatar(
+                    Some(&user_avatar_url(self.app.cdn(), u)),
+                    28.0,
+                    &label,
+                    14.0,
+                    BLURPLE(),
+                ),
                 _ => avatar(
-                    crate::app::dm_icon_url(dm).as_deref(),
+                    crate::app::dm_icon_url(self.app.cdn(), dm).as_deref(),
                     28.0,
                     &label,
                     14.0,
@@ -989,8 +996,8 @@ impl Root {
         }
         let width = (self.app.screen_w - 32.0).clamp(0.0, 440.0);
         let url = match (&self.app.sel_guild, &self.app.sel_channel) {
-            (Some(g), Some(c)) => format!("https://discord.com/channels/{g}/{c}"),
-            _ => "https://discord.com/app".to_string(),
+            (Some(g), Some(c)) => self.app.service.channel_url(Some(g), Some(c)),
+            _ => self.app.service.channel_url(None, None),
         };
         let content = card(SIDEBAR(), BORDER(), 8.0)
             .w(z(width))

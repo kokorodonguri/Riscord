@@ -18,6 +18,7 @@ use crate::voice::{VoiceCtl, VoiceSession};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+mod fluxer;
 mod rest;
 #[cfg(test)]
 use crate::inflate::Inflater;
@@ -550,6 +551,15 @@ impl Api {
         path: &str,
         body: Option<&Value>,
     ) -> Result<reqwest::Response> {
+        if self.cdn.fluxer {
+            let (path, body) = fluxer::rest_route(&method, path, body);
+            return self
+                .request_with(method, &path, false, |req| match &body {
+                    Some(b) => req.json(b),
+                    None => req,
+                })
+                .await;
+        }
         self.request_with(method, path, false, |req| match body {
             Some(b) => req.json(b),
             None => req,
@@ -1053,7 +1063,7 @@ async fn run(
         ctl,
     ));
 
-    tokio::spawn(load_lists(api.clone(), tx.clone()));
+    tokio::spawn(load_lists(api.clone(), tx.clone(), me_id.clone()));
 
     // One worker per guild coalesces bursts and repeats if another request arrives
     // while the previous snapshot is in flight.
@@ -1063,7 +1073,7 @@ async fn run(
             break;
         }
         if let Cmd::ReloadLists = &cmd {
-            tokio::spawn(load_lists(api.clone(), tx.clone()));
+            tokio::spawn(load_lists(api.clone(), tx.clone(), me_id.clone()));
             continue;
         }
         if let Cmd::LoadGuildChannels(gid) = &cmd {
@@ -1949,11 +1959,17 @@ async fn gateway_once_at(
         }
     };
     *hello = true;
+    // Fluxer へは Discord の形のコマンドを直して送る
+    session.outgoing = if fluxer { Some(fluxer::outgoing) } else { None };
     let first = match &resume {
         // 途中から再開する（切れていた間のイベントは Discord が送り直す）
         Some((id, seq)) => {
             json!({ "op": 6, "d": { "token": token, "session_id": id, "seq": seq } })
         }
+        None if fluxer => json!({
+            "op": 2,
+            "d": fluxer::identify(token, &status.lock().unwrap().status),
+        }),
         None => json!({
             "op": 2,
             "d": {
@@ -1998,6 +2014,16 @@ async fn gateway_once_at(
                 );
             }
             _ => {}
+        }
+        // Fluxer のイベントは Discord の形に直してから渡す
+        if fluxer && handles(t) {
+            let mut d = frame
+                .d
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<Value>(d.get()).ok())
+                .unwrap_or_default();
+            fluxer::incoming(t, &mut d);
+            return dispatch(t, d, tx, v_tx);
         }
         dispatch_raw(t, frame.d.as_deref(), tx, v_tx);
     })
@@ -2993,8 +3019,25 @@ fn voice_state_is_ours(state_session: Option<&str>, gateway_session: Option<&str
 }
 
 /// サーバー一覧と DM 一覧を取る（接続時と、一から identify し直したとき）
-async fn load_lists(api: Api, tx: Tx) {
-    match api.get::<Vec<Guild>>("/users/@me/guilds").await {
+/// 参加しているサーバーの一覧。Fluxer は owner（自分がオーナーか）を返さないので owner_id から決める
+async fn my_guilds(api: &Api, me: &str) -> Result<Vec<Guild>> {
+    if !api.cdn.fluxer {
+        return api.get::<Vec<Guild>>("/users/@me/guilds").await;
+    }
+    let list = api.get::<Vec<Value>>("/users/@me/guilds").await?;
+    Ok(list
+        .into_iter()
+        .filter_map(|mut g| {
+            if g.get("owner").is_none() {
+                g["owner"] = (g["owner_id"].as_str() == Some(me)).into();
+            }
+            serde_json::from_value(g).ok()
+        })
+        .collect())
+}
+
+async fn load_lists(api: Api, tx: Tx, me: String) {
+    match my_guilds(&api, &me).await {
         Ok(g) => {
             let mut perms = api.guild_perms.map.lock().unwrap();
             for guild in &g {
@@ -4261,6 +4304,124 @@ mod tests {
             assert_eq!(firsts[1]["op"], 6, "再接続は RESUME");
             assert_eq!(firsts[1]["d"]["session_id"], "sess");
             assert_eq!(firsts[1]["d"]["seq"], 5);
+        });
+    }
+
+    #[test]
+    fn fluxer_gateway_identifies_translates_commands_and_reads_ready() {
+        // Fluxer のつもりの手元のサーバー: identify の形、op 37 → 14 の変換、READY の正規化を通しで確かめる
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("ws://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+                ws.send(WsMsg::Text(
+                    r#"{"op":10,"d":{"heartbeat_interval":41250}}"#.into(),
+                ))
+                .await
+                .unwrap();
+                let mut got = Vec::new();
+                let first: Value = match ws.next().await.unwrap().unwrap() {
+                    WsMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+                    m => panic!("{m:?}"),
+                };
+                got.push(first);
+                let ready = json!({ "op": 0, "s": 1, "t": "READY", "d": {
+                    "session_id": "s", "version": 1, "user": { "id": "1" },
+                    "users": [{ "id": "2", "username": "friend" }],
+                    "relationships": [{ "id": "2", "type": 1 }],
+                    "read_states": [{ "id": "c", "last_message_id": "9", "mention_count": 1 }],
+                    "guilds": [], "private_channels": []
+                }});
+                ws.send(WsMsg::Text(ready.to_string().into()))
+                    .await
+                    .unwrap();
+                // READY のあとに届くコマンド（購読・見え方・Go Live）
+                while got.len() < 3 {
+                    match ws.next().await {
+                        Some(Ok(WsMsg::Text(t))) => {
+                            let v: Value = serde_json::from_str(&t).unwrap();
+                            if v["op"] != 1 {
+                                got.push(v);
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                ws.send(WsMsg::Text(r#"{"op":9,"d":false}"#.into()))
+                    .await
+                    .unwrap();
+                let _ = ws.next().await;
+                got
+            });
+            let s = sink();
+            let (out_tx, mut out) = unbounded_channel();
+            out_tx
+                .send(member_subscription("g", "c", &[[0, 99]]))
+                .unwrap();
+            out_tx
+                .send(json!({ "op": 18, "d": { "type": "guild" } }))
+                .unwrap();
+            out_tx
+                .send(presence_payload(&MyPresence {
+                    status: "dnd".into(),
+                    activity: true,
+                }))
+                .unwrap();
+            let status = Mutex::new(MyPresence {
+                status: "idle".into(),
+                activity: true,
+            });
+            let mut session = GatewaySession::default();
+            let (mut ready, mut hello) = (false, false);
+            let end = gateway_once_at(
+                &base,
+                true,
+                "flx_tok",
+                &s.tx,
+                &mut out,
+                &status,
+                &s.v_tx,
+                &mut session,
+                &mut ready,
+                &mut hello,
+            )
+            .await
+            .unwrap();
+            assert_eq!(end, GatewayEnd::Reidentify);
+            let got = server.await.unwrap();
+            assert_eq!(got[0]["op"], 2);
+            assert_eq!(got[0]["d"]["token"], "flx_tok");
+            assert_eq!(
+                got[0]["d"]["presence"],
+                json!({ "status": "idle", "afk": false })
+            );
+            assert!(got[0]["d"].get("compress").is_none());
+            // Go Live（op 18）は送らず、購読は op 14、見え方はアクティビティなし
+            assert_eq!(got[1]["op"], 14);
+            assert_eq!(
+                got[1]["d"]["subscriptions"]["g"]["member_list_channels"]["c"],
+                json!([[0, 99]])
+            );
+            assert_eq!(
+                got[2],
+                json!({ "op": 3, "d": { "status": "dnd", "afk": false } })
+            );
+            let events: Vec<Event> = s.rx.try_iter().collect();
+            let extra = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ReadyExtra(v) => Some(v.clone()),
+                    _ => None,
+                })
+                .expect("ReadyExtra");
+            assert_eq!(extra["relationships"][0]["user"]["username"], "friend");
+            assert_eq!(extra["read_state"]["entries"][0]["id"], "c");
         });
     }
 

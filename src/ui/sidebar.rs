@@ -1530,16 +1530,21 @@ impl Root {
                                     .child(line(format!("{cname} / {place}"), 12.0, MUTED())),
                             ),
                     )
-                    .when(connected && in_guild, |d| {
-                        d.child(
-                            icon_button("soundboard", IconName::Volume2, 32.0)
-                                .tooltip(tip(tr!("サウンドボード", "Soundboard", "音效板")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.app.toggle_soundboard();
-                                    cx.notify();
-                                })),
-                        )
-                    })
+                    .when(
+                        connected
+                            && in_guild
+                            && a.service.supports(crate::service::Feature::Soundboard),
+                        |d| {
+                            d.child(
+                                icon_button("soundboard", IconName::Volume2, 32.0)
+                                    .tooltip(tip(tr!("サウンドボード", "Soundboard", "音效板")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.toggle_soundboard();
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
                     .when(connected, |d| {
                         let sharing = a.my_stream.is_some();
                         let b = icon_button(

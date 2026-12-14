@@ -336,6 +336,10 @@ impl App {
 
     /// 検索の枠を出す・閉じる
     pub fn toggle_search(&mut self) {
+        // Fluxer の検索は別の API なので、まだ使えない
+        if !self.service.supports(crate::service::Feature::Search) {
+            return;
+        }
         if self.side == SidePanel::Search {
             self.close_side();
         } else {

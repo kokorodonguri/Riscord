@@ -188,8 +188,16 @@ pub(crate) async fn run_session(
                 if is_voice_state(&command) && at.elapsed() > UNSENT_TTL {
                     continue;
                 }
+                // 送る形に直す（Fluxer）。送り損ねたら直す前の形で溜め直す
+                let wire = match session.outgoing {
+                    Some(f) => match f(command.clone()) {
+                        Some(c) => c,
+                        None => continue,
+                    },
+                    None => command.clone(),
+                };
                 limit.record();
-                if let Err(e) = send_timed(&mut socket, Message::Text(command.to_string().into())).await {
+                if let Err(e) = send_timed(&mut socket, Message::Text(wire.to_string().into())).await {
                     session.keep_unsent(at, command);
                     return Err(e);
                 }
@@ -303,6 +311,8 @@ pub(crate) struct GatewaySession {
     pub pending: std::collections::VecDeque<(tokio::time::Instant, serde_json::Value)>,
     /// close_command を受け取った（ログアウト）。つなぎ直さない
     pub closing: bool,
+    /// 送る直前にコマンドを書き換える（Fluxer へ Discord の形のコマンドを送るとき）。None を返したら送らない
+    pub outgoing: Option<fn(serde_json::Value) -> Option<serde_json::Value>>,
 }
 
 /// 溜めておいた op 4 を送ってよい時間。これより古いと、その間に VC から外されていても入り直してしまう
@@ -458,9 +468,11 @@ impl GatewaySession {
     pub fn reset_keeping_unsent(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         let closing = self.closing;
+        let outgoing = self.outgoing;
         *self = GatewaySession {
             pending,
             closing,
+            outgoing,
             ..Default::default()
         };
     }

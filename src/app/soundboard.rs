@@ -113,6 +113,9 @@ impl App {
         if self.soundboard.take().is_some() {
             return;
         }
+        if !self.service.supports(crate::service::Feature::Soundboard) {
+            return;
+        }
         let Some((guild_id, _)) = self.soundboard_voice() else {
             return;
         };

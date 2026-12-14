@@ -855,23 +855,26 @@ impl Root {
                 );
         }
         let search_open = a.side == crate::app::SidePanel::Search;
-        right = right.child(
-            toggle_icon("search_toggle", IconName::Search, search_open)
-                .tooltip(tip(if search_open {
-                    tr!("検索を閉じる", "Close search", "关闭搜索")
-                } else if cfg!(target_os = "macos") {
-                    tr!("検索（⌘F）", "Search (⌘F)", "搜索（⌘F）")
-                } else {
-                    tr!("検索（Ctrl+F）", "Search (Ctrl+F)", "搜索（Ctrl+F）")
-                }))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.app.toggle_search();
-                    if this.app.side == crate::app::SidePanel::Search {
-                        this.inp.search.update(cx, |s, cx| s.focus(window, cx));
-                    }
-                    cx.notify();
-                })),
-        );
+        let can_search = a.service.supports(crate::service::Feature::Search);
+        right = right.when(can_search, |right| {
+            right.child(
+                toggle_icon("search_toggle", IconName::Search, search_open)
+                    .tooltip(tip(if search_open {
+                        tr!("検索を閉じる", "Close search", "关闭搜索")
+                    } else if cfg!(target_os = "macos") {
+                        tr!("検索（⌘F）", "Search (⌘F)", "搜索（⌘F）")
+                    } else {
+                        tr!("検索（Ctrl+F）", "Search (Ctrl+F)", "搜索（Ctrl+F）")
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.app.toggle_search();
+                        if this.app.side == crate::app::SidePanel::Search {
+                            this.inp.search.update(cx, |s, cx| s.focus(window, cx));
+                        }
+                        cx.notify();
+                    })),
+            )
+        });
         // スレッド: 参加・退出。テキストチャンネル: スレッド一覧
         if c.is_thread() && shown(HeaderExtra::Thread) {
             let (tid, joined) = (c.id.clone(), a.joined_threads.contains(&c.id));

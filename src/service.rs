@@ -186,13 +186,10 @@ impl Service {
         match self {
             Service::Discord => true,
             Service::Fluxer(_) => match f {
-                Feature::QrLogin
-                | Feature::GoLive
+                Feature::GoLive
                 | Feature::Soundboard
                 | Feature::SlashCommands
-                | Feature::Search
-                | Feature::Stickers => false,
-                Feature::Voice => true,
+                | Feature::Search => false,
             },
         }
     }
@@ -201,14 +198,11 @@ impl Service {
 /// サービスによって使えない機能
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
-    QrLogin,
-    Voice,
     /// Discord の Go Live（画面共有・視聴）
     GoLive,
     Soundboard,
     SlashCommands,
     Search,
-    Stickers,
 }
 
 pub fn path(profile: Option<&str>) -> PathBuf {

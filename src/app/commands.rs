@@ -339,6 +339,13 @@ impl App {
 
     /// 今いる場所で使えるコマンドを読む（読んでいなければ・古ければ）
     pub fn ensure_commands(&mut self) {
+        // Fluxer にスラッシュコマンドの一覧は無い
+        if !self
+            .service
+            .supports(crate::service::Feature::SlashCommands)
+        {
+            return;
+        }
         let Some(scope) = self.command_scope() else {
             return;
         };

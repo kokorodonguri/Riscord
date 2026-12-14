@@ -1896,7 +1896,13 @@ impl App {
                         }
                     }
                     // 別アカウントの一覧に名前を出すため、プロファイルのフォルダに覚えておく
-                    crate::profile::remember_account(self.profile.as_deref(), u.display());
+                    // Fluxer のアカウントは、Discord のものと見分けられるよう印を付ける
+                    let label = if self.service.is_fluxer() {
+                        format!("{} ({})", u.display(), self.service.name())
+                    } else {
+                        u.display().to_string()
+                    };
+                    crate::profile::remember_account(self.profile.as_deref(), &label);
                     // 前に別のアカウントでログインしていたら、そのアカウントの削除・編集の記録を捨てる
                     self.message_log.set_owner(&u.id);
                     self.me = Some(u);
@@ -5504,6 +5510,15 @@ impl App {
 
     /// 画面共有を始める・やめる
     pub fn toggle_stream(&mut self) {
+        // Fluxer の画面共有は LiveKit 側で行う（Discord の Go Live は使えない）
+        if self.my_stream.is_none() && !self.service.supports(crate::service::Feature::GoLive) {
+            self.show_toast(tr!(
+                "Fluxer では画面共有はまだ使えません",
+                "Screen sharing isn't available on Fluxer yet",
+                "Fluxer 暂不支持共享屏幕"
+            ));
+            return;
+        }
         if self.my_stream.is_some() {
             self.my_stream = None;
             self.stream_viewers.clear();

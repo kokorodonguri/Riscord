@@ -5007,23 +5007,31 @@ impl App {
     /// ログインの通信（QR コード・メールアドレス・二段階認証）の結果を受け取る
     pub fn poll_login(&mut self) {
         let mut token = None;
-        if let Some(rx) = &self.login.busy {
+        while let Some(rx) = &self.login.busy {
             match rx.try_recv() {
+                // 途中経過: まだ終わっていないので受け口は残す
+                Ok(LoginEvent::Notice(m)) => self.login.notice = Some(m),
                 Ok(e) => {
                     self.login.busy = None;
+                    self.login.notice = None;
                     match e {
-                        LoginEvent::Token(t) => token = Some(t),
+                        LoginEvent::Token(t) => token = Some((t, crate::service::Service::Discord)),
+                        LoginEvent::FluxerToken {
+                            token: t,
+                            endpoints,
+                        } => token = Some((t, crate::service::Service::Fluxer(endpoints))),
                         LoginEvent::Mfa { ticket } => {
                             self.login.mfa_ticket = Some(ticket);
                             self.login.mfa_code.clear();
                             self.login_error = None;
                         }
-                        LoginEvent::Error(e) => self.login_error = Some(e),
+                        LoginEvent::Error(e) if !e.is_empty() => self.login_error = Some(e),
                         _ => {}
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.login.busy = None;
+                    self.login.notice = None;
                     self.login_error = Some(
                         tr!(
                             "ログインできませんでした。もう一度お試しください。",
@@ -5033,7 +5041,20 @@ impl App {
                         .into(),
                     );
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if let Some(h) = self.login.handoff.as_mut() {
+            while let Ok(e) = h.rx.try_recv() {
+                match e {
+                    LoginEvent::HandoffCode(c) => h.code = Some(c),
+                    LoginEvent::QrEnded(m) | LoginEvent::Error(m) => h.ended = Some(m),
+                    LoginEvent::FluxerToken {
+                        token: t,
+                        endpoints,
+                    } => token = Some((t, crate::service::Service::Fluxer(endpoints))),
+                    _ => {}
+                }
             }
         }
         if let Some(qr) = self.login.qr.as_mut() {
@@ -5047,18 +5068,42 @@ impl App {
                         qr.scanned = Some((name, avatar_url))
                     }
                     LoginEvent::QrEnded(m) | LoginEvent::Error(m) => qr.ended = Some(m),
-                    LoginEvent::Token(t) => token = Some(t),
-                    LoginEvent::Mfa { .. } => {}
+                    LoginEvent::Token(t) => token = Some((t, crate::service::Service::Discord)),
+                    _ => {}
                 }
             }
         }
-        if let Some(t) = token {
-            self.finish_login(t);
+        if let Some((t, service)) = token {
+            self.finish_login(t, service);
         }
     }
 
-    /// 受け取ったトークンでつなぐ。保存は今までどおり、自分の情報が届いたとき（Event::Me）に token_input から行う
-    pub fn finish_login(&mut self, token: String) {
+    /// ログイン画面で Fluxer を選んでいるか
+    pub fn login_fluxer(&self) -> bool {
+        self.login.fluxer.unwrap_or(self.service.is_fluxer())
+    }
+
+    /// ログインする Fluxer のインスタンス（入力されたもの → 今のサービスのもの → 公式）
+    pub fn login_instance(&self) -> String {
+        let typed = self.login.instance.trim();
+        if !typed.is_empty() {
+            return typed.to_string();
+        }
+        match &self.service {
+            crate::service::Service::Fluxer(e) if !e.instance.is_empty() => e.instance.clone(),
+            _ => crate::service::FLUXER_DEFAULT_INSTANCE.to_string(),
+        }
+    }
+
+    /// 受け取ったトークンでつなぐ。保存は今までどおり、自分の情報が届いたとき（Event::Me）に token_input から行う。
+    /// つなぐ先（Discord / Fluxer）はここで決まり、プロファイルの service.json に書く
+    pub fn finish_login(&mut self, token: String, service: crate::service::Service) {
+        if let Err(e) = crate::service::save(self.profile.as_deref(), &service) {
+            eprintln!("つなぐ先を保存できませんでした: {e}");
+        }
+        self.service = service;
+        self.login.handoff = None;
+        self.login.notice = None;
         self.login.qr = None;
         self.login.password.clear();
         self.login.mfa_ticket = None;
@@ -5785,6 +5830,47 @@ pub struct LoginState {
     /// 送信中のメールアドレス・二段階認証の結果の受け口
     pub busy: Option<Receiver<LoginEvent>>,
     pub qr: Option<QrSession>,
+    /// ログイン先に Fluxer を選んでいるか。None はこのアカウントの今のサービスに従う
+    pub fluxer: Option<bool>,
+    /// Fluxer のインスタンス（空なら今のサービスのもの、それも無ければ公式）
+    pub instance: String,
+    /// インスタンスの入力欄を開いている
+    pub show_instance: bool,
+    /// 途中経過の案内（新しい場所からのログインの承認待ちなど）
+    pub notice: Option<String>,
+    /// Fluxer のハンドオフ（QR コードの代わり）
+    pub handoff: Option<HandoffSession>,
+}
+
+/// Fluxer のハンドオフでのログイン 1 回分。捨てると通信も止まる（サーバー側のコードも取り消す）
+pub struct HandoffSession {
+    pub rx: Receiver<LoginEvent>,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// 承認してもらうコード
+    pub code: Option<String>,
+    /// 期限切れ・拒否（説明）
+    pub ended: Option<String>,
+    /// どのインスタンスのコードか（インスタンスを変えたら作り直す）
+    pub instance: String,
+}
+
+impl HandoffSession {
+    pub fn start(ctx: &Waker, instance: String) -> Self {
+        let (rx, cancel) = login::start_handoff(ctx, instance.clone());
+        HandoffSession {
+            rx,
+            cancel,
+            code: None,
+            ended: None,
+            instance,
+        }
+    }
+}
+
+impl Drop for HandoffSession {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
 }
 
 /// QR コードでのログイン 1回分。捨てると通信も止まる

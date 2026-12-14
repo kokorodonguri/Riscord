@@ -1,10 +1,11 @@
-//! ログイン画面（QR コード・メールアドレスとパスワード・二段階認証）
+//! ログイン画面（QR コード・メールアドレスとパスワード・二段階認証）。
+//! 上の切り替えで Discord か Fluxer を選ぶ。Fluxer では QR コードの代わりにハンドオフのコードを出す
 use gpui::component::input::Input;
 use gpui::prelude::*;
 use gpui::*;
 
 use super::*;
-use crate::app::QrSession;
+use crate::app::{HandoffSession, QrSession};
 use crate::color::Color32;
 use crate::login;
 
@@ -39,16 +40,20 @@ impl Root {
         a.login_error = None;
         if let Some(ticket) = a.login.mfa_ticket.clone() {
             if !a.login.mfa_code.trim().is_empty() {
+                let fluxer = a.login_fluxer().then(|| a.login_instance());
                 a.login.busy = Some(login::mfa(
                     &a.waker,
+                    fluxer,
                     ticket,
                     a.login.mfa_code.trim().to_string(),
                 ));
             }
         } else {
             if !a.login.email.trim().is_empty() && !a.login.password.is_empty() {
+                let fluxer = a.login_fluxer().then(|| a.login_instance());
                 a.login.busy = Some(login::password(
                     &a.waker,
+                    fluxer,
                     a.login.email.trim().to_string(),
                     a.login.password.clone(),
                 ));
@@ -71,38 +76,60 @@ impl Root {
                         .child(self.login_form(window, cx)),
                 )
                 .child(div().mx(z(32.0)).w(px(1.0)).h(z(300.0)).bg(DIVIDER()))
-                .child(div().w(z(240.0)).child(self.login_qr(cx)))
+                .child(div().w(z(240.0)).child(self.login_side(cx)))
         } else {
             div()
                 .flex()
                 .flex_col()
                 .child(self.login_form(window, cx))
                 .child(div().my(z(24.0)).child(hline(DIVIDER())))
-                .child(self.login_qr(cx))
+                .child(self.login_side(cx))
+        };
+        let notice = if self.app.login_fluxer() {
+            tr!(
+                "Riscord は Fluxer の公式クライアントではありません。",
+                "Riscord is not an official Fluxer client.",
+                "Riscord 不是 Fluxer 的官方客户端。"
+            )
+        } else {
+            tr!("Riscord は非公式のクライアントです。利用は Discord の利用規約に抵触する可能性があります。", "Riscord is an unofficial client. Using it may violate Discord's Terms of Service.", "Riscord 是非官方客户端。使用它可能违反 Discord 的服务条款。")
         };
         let width = if wide {
             z(720.0)
         } else {
             z((self.app.screen_w - 64.0).clamp(0.0, 420.0))
         };
-        div().id("login").size_full().bg(RAIL()).overflow_y_scroll().child(
-            div().w_full().min_h_full().flex().flex_col().items_center().justify_center().py(z(24.0)).child(
+        div()
+            .id("login")
+            .size_full()
+            .bg(RAIL())
+            .overflow_y_scroll()
+            .child(
                 div()
-                    .bg(CHAT())
-                    .rounded(z(8.0))
-                    .p(z(32.0))
-                    .w(width + z(64.0))
+                    .w_full()
+                    .min_h_full()
                     .flex()
                     .flex_col()
-                    .child(card)
+                    .items_center()
+                    .justify_center()
+                    .py(z(24.0))
                     .child(
                         div()
-                            .mt(z(20.0))
-                            .text_center()
-                            .child(text(tr!("Riscord は非公式のクライアントです。利用は Discord の利用規約に抵触する可能性があります。", "Riscord is an unofficial client. Using it may violate Discord's Terms of Service.", "Riscord 是非官方客户端。使用它可能违反 Discord 的服务条款。"), 12.0, FAINT())),
+                            .bg(CHAT())
+                            .rounded(z(8.0))
+                            .p(z(32.0))
+                            .w(width + z(64.0))
+                            .flex()
+                            .flex_col()
+                            .child(self.login_service_switch(cx))
+                            .child(card)
+                            .child(div().mt(z(20.0)).text_center().child(text(
+                                notice,
+                                12.0,
+                                FAINT(),
+                            ))),
                     ),
-            ),
-        )
+            )
     }
 
     /// 左側: メールアドレスとパスワード（二段階認証のコード）
@@ -114,11 +141,19 @@ impl Root {
         } else {
             (
                 tr!("おかえりなさい！", "Welcome back!", "欢迎回来！"),
-                tr!(
-                    "Discord のアカウントでログインします。",
-                    "Log in with your Discord account.",
-                    "使用你的 Discord 账号登录。"
-                ),
+                if a.login_fluxer() {
+                    tr!(
+                        "Fluxer のアカウントでログインします。",
+                        "Log in with your Fluxer account.",
+                        "使用你的 Fluxer 账号登录。"
+                    )
+                } else {
+                    tr!(
+                        "Discord のアカウントでログインします。",
+                        "Log in with your Discord account.",
+                        "使用你的 Discord 账号登录。"
+                    )
+                },
             )
         };
         let mut col = div().flex().flex_col().child(
@@ -194,12 +229,20 @@ impl Root {
                 ));
         } else {
             let ready = !busy && !a.login.email.trim().is_empty() && !a.login.password.is_empty();
+            let fluxer = a.login_fluxer();
+            if fluxer {
+                col = col.child(self.login_instance_row(busy, cx));
+            }
             col = col
-                .child(label(tr!(
-                    "メールアドレスまたは電話番号",
-                    "Email or phone number",
-                    "邮箱或手机号"
-                )))
+                .child(label(if fluxer {
+                    tr!("メールアドレス", "Email", "邮箱")
+                } else {
+                    tr!(
+                        "メールアドレスまたは電話番号",
+                        "Email or phone number",
+                        "邮箱或手机号"
+                    )
+                }))
                 .child(login_input(&self.inp.email, busy))
                 .child(div().h(z(16.0)))
                 .child(label(tr!("パスワード", "Password", "密码")))
@@ -224,8 +267,200 @@ impl Root {
                 )));
         }
 
+        if let Some(n) = &a.login.notice {
+            col = col.child(text(n.clone(), 14.0, MUTED()).mt(z(10.0)));
+        }
         if let Some(e) = &a.login_error {
             col = col.child(text(e.clone(), 14.0, RED()).mt(z(10.0)));
+        }
+        col
+    }
+
+    /// 上の「Discord / Fluxer」の切り替え
+    fn login_service_switch(&mut self, cx: &mut Context<Self>) -> Div {
+        let fluxer = self.app.login_fluxer();
+        let busy = self.app.login.busy.is_some();
+        let tab = |id: &'static str,
+                   name: &'static str,
+                   on: bool,
+                   to_fluxer: bool,
+                   cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .px(z(16.0))
+                .py(z(6.0))
+                .rounded(z(6.0))
+                .when(on, |d| d.bg(BLURPLE()))
+                .when(!on && !busy, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(HOVER()))
+                })
+                .child(medium(
+                    name,
+                    14.0,
+                    if on { Color32::WHITE } else { MUTED() },
+                ))
+                .when(!on && !busy, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        let a = &mut this.app;
+                        a.login.fluxer = Some(to_fluxer);
+                        // 途中まで進んだ二段階認証・承認待ちは別のサービスのものなので捨てる
+                        a.login.mfa_ticket = None;
+                        a.login.mfa_code.clear();
+                        a.login.notice = None;
+                        a.login_error = None;
+                        cx.notify();
+                    }))
+                })
+        };
+        div().flex().justify_center().mb(z(20.0)).child(
+            div()
+                .flex()
+                .gap(z(4.0))
+                .p(z(4.0))
+                .rounded(z(8.0))
+                .bg(RAIL())
+                .child(tab("svc_discord", "Discord", !fluxer, false, cx))
+                .child(tab("svc_fluxer", "Fluxer", fluxer, true, cx)),
+        )
+    }
+
+    /// Fluxer のサーバー（インスタンス）。ふだんは名前だけ出し、「変更」で入力欄を開く
+    fn login_instance_row(&self, busy: bool, cx: &mut Context<Self>) -> Div {
+        let a = &self.app;
+        if a.login.show_instance {
+            return div()
+                .flex()
+                .flex_col()
+                .mb(z(16.0))
+                .child(label(tr!(
+                    "サーバー（自前の Fluxer なら変更）",
+                    "Server (change it for a self-hosted Fluxer)",
+                    "服务器（自建 Fluxer 时修改）"
+                )))
+                .child(login_input(&self.inp.instance, busy))
+                .child(div().mt(z(6.0)).child(
+                    link_text("instance_done", tr!("決定", "Done", "确定")).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.app.login.show_instance = false;
+                            cx.notify();
+                        },
+                    )),
+                ));
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(z(6.0))
+            .mb(z(16.0))
+            .child(text(
+                tr!(
+                    "サーバー: {}",
+                    "Server: {}",
+                    "服务器：{}",
+                    a.login_instance()
+                ),
+                13.0,
+                MUTED(),
+            ))
+            .when(!busy, |d| {
+                d.child(
+                    link_text("instance_change", tr!("変更", "Change", "更改")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let a = &mut this.app;
+                            if a.login.instance.trim().is_empty() {
+                                a.login.instance = a.login_instance();
+                            }
+                            a.login.show_instance = true;
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+    }
+
+    /// 右側: Discord は QR コード、Fluxer はハンドオフのコード
+    fn login_side(&mut self, cx: &mut Context<Self>) -> Div {
+        if self.app.login_fluxer() {
+            self.login_handoff(cx)
+        } else {
+            self.login_qr(cx)
+        }
+    }
+
+    /// Fluxer のハンドオフ: ログイン済みの Fluxer（Web 版・アプリ）でこのコードを承認してもらう
+    fn login_handoff(&mut self, cx: &mut Context<Self>) -> Div {
+        let h = self.app.login.handoff.as_ref();
+        let code = h.and_then(|h| h.code.clone());
+        let ended = h.and_then(|h| h.ended.clone());
+        let restart = cx.listener(|this, _, _, cx| {
+            let instance = this.app.login_instance();
+            this.app.login.handoff = Some(HandoffSession::start(&this.app.waker, instance));
+            cx.notify();
+        });
+        let shown: AnyElement = match &code {
+            Some(c) => {
+                // 6 文字ずつに分けて見せる（届くコードはふつう「XXXXXX-XXXXXX」）
+                let (l, r) = match c.split_once('-') {
+                    Some(p) => p,
+                    None => c.split_at(c.len() / 2),
+                };
+                div()
+                    .w_full()
+                    .py(z(18.0))
+                    .rounded(z(8.0))
+                    .bg(RAIL())
+                    .flex()
+                    .justify_center()
+                    .when(ended.is_some(), |d| d.opacity(0.4))
+                    .child(div().font_family(mono_family()).child(medium(
+                        format!("{l} {r}"),
+                        22.0,
+                        WHITE(),
+                    )))
+                    .into_any_element()
+            }
+            None => div()
+                .w_full()
+                .h(z(64.0))
+                .rounded(z(8.0))
+                .bg(RAIL())
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(ended.is_none(), |d| d.child(spinner(24.0)))
+                .into_any_element(),
+        };
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .text_center()
+            .child(medium(
+                tr!(
+                    "ハンドオフでログイン",
+                    "Log in with a handoff code",
+                    "使用交接码登录"
+                ),
+                20.0,
+                WHITE(),
+            ))
+            .child(div().h(z(14.0)))
+            .child(shown)
+            .child(div().h(z(14.0)));
+        match ended {
+            Some(msg) => {
+                col = col.child(text(msg, 14.0, MUTED())).child(
+                    small_button(
+                        "handoff_restart",
+                        tr!("コードを作り直す", "Regenerate code", "重新生成交接码"),
+                    )
+                    .mt(z(10.0))
+                    .on_click(restart),
+                );
+            }
+            None => {
+                col = col.child(text(tr!("ログイン済みの Fluxer（Web 版・アプリ）で、このコードを入力して承認してください。パスワードの入力はいりません。", "In Fluxer where you're already logged in (web or app), enter this code and approve it. No password needed.", "在已登录的 Fluxer（网页版或应用）中输入此代码并批准。无需输入密码。"), 14.0, MUTED()));
+            }
         }
         col
     }

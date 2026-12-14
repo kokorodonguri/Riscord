@@ -4,6 +4,7 @@
 
 #[macro_use]
 mod i18n;
+mod altcha;
 mod app;
 mod cache;
 mod clip;

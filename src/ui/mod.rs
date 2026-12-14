@@ -289,6 +289,8 @@ pub struct Inputs {
     pub email: Entity<InputState>,
     pub password: Entity<InputState>,
     pub mfa: Entity<InputState>,
+    /// Fluxer のインスタンス（ログイン画面）
+    pub instance: Entity<InputState>,
     pub settings_query: Entity<InputState>,
     pub name: Entity<InputState>,
     pub pronouns: Entity<InputState>,
@@ -839,6 +841,7 @@ impl Root {
                 false,
             ),
             email: new_input(window, cx, "", false),
+            instance: new_input(window, cx, crate::service::FLUXER_DEFAULT_INSTANCE, false),
             password: new_input(window, cx, "", true),
             mfa: new_input(window, cx, "123456", false),
             settings_query: new_input(window, cx, tr!("検索", "Search", "搜索"), false),
@@ -993,6 +996,9 @@ impl Root {
                 Some(&mut a.login.password)
             }),
             bind(cx, window, &inp.mfa, None, |a| Some(&mut a.login.mfa_code)),
+            bind(cx, window, &inp.instance, None, |a| {
+                Some(&mut a.login.instance)
+            }),
             bind(cx, window, &inp.settings_query, None, |a| {
                 Some(&mut a.settings_query)
             }),
@@ -1568,9 +1574,30 @@ impl Root {
         self.app.save_snapshot(false);
         if !self.app.in_home() {
             self.app.poll_login();
-            // QR コードは画面を開いたら用意しておく（期限切れ・取り消しのあとは押されるまで作り直さない）
-            if self.app.backend.is_none() && self.app.login.qr.is_none() {
-                self.app.login.qr = Some(st::QrSession::start(&self.app.waker));
+            // QR コード（Fluxer ではハンドオフのコード）は画面を開いたら用意しておく
+            // （期限切れ・取り消しのあとは押されるまで作り直さない）
+            if self.app.backend.is_none() {
+                if self.app.login_fluxer() {
+                    self.app.login.qr = None;
+                    // インスタンスを変えたら作り直す。入力中に何度も作らないよう、入力欄を閉じてから
+                    let instance = self.app.login_instance();
+                    let stale = self
+                        .app
+                        .login
+                        .handoff
+                        .as_ref()
+                        .is_some_and(|h| h.instance != instance);
+                    if (self.app.login.handoff.is_none() || stale) && !self.app.login.show_instance
+                    {
+                        self.app.login.handoff =
+                            Some(st::HandoffSession::start(&self.app.waker, instance));
+                    }
+                } else {
+                    self.app.login.handoff = None;
+                    if self.app.login.qr.is_none() {
+                        self.app.login.qr = Some(st::QrSession::start(&self.app.waker));
+                    }
+                }
             }
         }
         if take_mono_changed() {
@@ -1638,6 +1665,7 @@ impl Root {
         sync(&self.inp.email, &self.app.login.email, window, cx);
         sync(&self.inp.password, &self.app.login.password, window, cx);
         sync(&self.inp.mfa, &self.app.login.mfa_code, window, cx);
+        sync(&self.inp.instance, &self.app.login.instance, window, cx);
         sync(&self.inp.dm_filter, &self.app.dm_filter, window, cx);
         sync(
             &self.inp.settings_query,

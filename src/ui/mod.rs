@@ -454,6 +454,8 @@ pub struct Root {
     pub pane_style: Option<PaneStyle>,
     /// 最後に描いた時刻。描かれない間（最小化など）は、届いたイベントを待ち受けのループで取り出す
     last_render: Instant,
+    /// 描かれていない間に直接 poll した時刻（続けて回らないように）
+    last_direct_poll: Instant,
     /// チャンネルごとの書きかけ（本文・添付）。移ったらしまい、戻ったら出す
     pub drafts: HashMap<String, Draft>,
     /// いまの入力欄の中身がどのチャンネルのものか（None = まだ決めていない）
@@ -728,6 +730,8 @@ fn default_family() -> SharedString {
 const WAKE_COALESCE: Duration = Duration::from_millis(100);
 /// これより長く描かれていなければ、描画を待たずにイベントを取り出す
 const POLL_WITHOUT_RENDER: Duration = Duration::from_secs(1);
+/// 描かれていない間に、起こされて直接 poll する間隔の下限
+const DIRECT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 impl Root {
     /// profile = この区画のアカウントのプロファイル。primary = ウィンドウの最初の区画
@@ -770,7 +774,14 @@ impl Root {
                         // イベントがたまり続けないようここで取り出す
                         let updated = this.update(cx, |root, cx| {
                             if root.last_render.elapsed() > POLL_WITHOUT_RENDER {
-                                root.app.poll();
+                                // poll の中で起こされても続けて回らないよう、ここで直接 poll するのは間を空けて
+                                // （続けて回すと UI スレッドを使い切って、描画も入力も止まる）
+                                if root.last_direct_poll.elapsed() >= DIRECT_POLL_INTERVAL {
+                                    root.last_direct_poll = Instant::now();
+                                    root.app.poll();
+                                } else {
+                                    root.app.repaint_after(DIRECT_POLL_INTERVAL);
+                                }
                             }
                             cx.notify()
                         });
@@ -1335,6 +1346,7 @@ impl Root {
             pending_mentions: Default::default(),
             pane_style: None,
             last_render: Instant::now(),
+            last_direct_poll: Instant::now(),
             drafts: HashMap::new(),
             draft_at: None,
             esc_composing: false,

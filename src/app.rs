@@ -5709,6 +5709,11 @@ impl App {
     /// プラグインが頼んだ操作を行う
     pub fn run_plugin_actions(&mut self, actions: Vec<crate::plugins::Action>) {
         use crate::plugins::Action;
+        // 何も無ければ描き直しも頼まない。poll から毎回呼ばれるので、ここで起こすと
+        // 「描かれていない間は起こされたら poll する」と合わさって止まらなくなる
+        if actions.is_empty() {
+            return;
+        }
         // 通知は 1 件ごとにスレッドを使うので、一度に出す数と長さを抑える（大量に有効でも埋もれないように）
         const MAX_NOTIFY: usize = 3;
         let mut notified = 0;
@@ -6121,6 +6126,38 @@ mod settings_recovery_tests {
 mod reaction_tests {
     use super::*;
     use crate::net::ApiCall;
+
+    /// 何も起きていない poll では描き直しを頼まない。頼むと、描かれていない間は
+    /// 「起こされたら poll する」と合わさって UI スレッドが回り続ける（起動直後に固まった）
+    #[test]
+    fn idle_poll_does_not_ask_for_another_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake_count = wakes.clone();
+        let mut app = App {
+            waker: Waker::new(move |d| {
+                if d.is_none() {
+                    wake_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            ..App::default()
+        };
+        let (_tx, ev) = std::sync::mpsc::channel();
+        let (cmd, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.backend = Some(Backend { cmd, ev });
+        app.poll();
+        wakes.store(0, Ordering::Relaxed);
+        for _ in 0..3 {
+            app.poll();
+        }
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            0,
+            "何も無い poll が自分を起こした"
+        );
+        app.run_plugin_actions(Vec::new());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn poll_continues_a_full_batch_in_order() {

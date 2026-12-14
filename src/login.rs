@@ -46,8 +46,13 @@ pub enum LoginEvent {
         token: String,
         endpoints: crate::service::Endpoints,
     },
-    /// Fluxer のハンドオフのコード（ログイン済みの Fluxer で承認してもらう）
-    HandoffCode(String),
+    /// Fluxer のハンドオフのコード（ログイン済みの Fluxer で承認してもらう）。
+    /// browser はブラウザでログインしてそのまま承認する URL、sso はサーバーのシングルサインオン
+    HandoffCode {
+        code: String,
+        browser: Option<String>,
+        sso: Option<crate::service::Sso>,
+    },
     /// 途中経過の案内（新しい場所からのログインをメールで承認するのを待っている、など）。まだ続く
     Notice(String),
     /// 二段階認証のコードが要る（ticket を MFA の送信に使う）
@@ -800,7 +805,11 @@ mod fluxer {
             ));
             return;
         };
-        if !tx.send(LoginEvent::HandoffCode(code.to_string())) {
+        if !tx.send(LoginEvent::HandoffCode {
+            code: code.to_string(),
+            browser: e.browser_login_url(code),
+            sso: e.sso.clone(),
+        }) {
             return;
         }
         let status_url = format!("{base}/auth/handoff/{code}/status");
@@ -908,9 +917,9 @@ mod fluxer {
             )
             .into(),
             "SSO_REQUIRED" => tr!(
-                "このサーバーはシングルサインオン（SSO）でのログインが必要です。Riscord では使えません。",
-                "This server requires single sign-on (SSO), which Riscord doesn't support.",
-                "此服务器要求单点登录（SSO），Riscord 不支持。"
+                "このサーバーはシングルサインオン（SSO）でのログインが必要です。右の「ブラウザでログイン」から入ってください。",
+                "This server requires single sign-on (SSO). Use \"Log in in the browser\" on the right.",
+                "此服务器要求单点登录（SSO）。请使用右侧的「在浏览器中登录」。"
             )
             .into(),
             "ACCOUNT_DISABLED" | "ACCESS_DENIED" => tr!(

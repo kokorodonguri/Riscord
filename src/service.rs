@@ -40,6 +40,45 @@ pub struct Endpoints {
     /// 招待リンクの土台（例: https://fluxer.gg）
     #[serde(default)]
     pub invite: String,
+    /// シングルサインオン（ブラウザで外部のアカウントにログインする）。使えないサーバーでは None
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sso: Option<Sso>,
+}
+
+/// サーバーのシングルサインオンの設定（/.well-known/fluxer の sso）
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sso {
+    /// ボタンの文言（例: Login with Kairun Accounts）。無ければ提供元の名前から作る
+    pub label: String,
+    /// SSO でしかログインできない（パスワードでは入れない）
+    pub enforced: bool,
+}
+
+impl Endpoints {
+    /// ブラウザでログインして、このハンドオフのコードを承認してもらう URL。
+    /// 公式のデスクトップ版と同じ形（{webapp}/login?handoff=1&code=…&api=…、SSO なら &sso=1）
+    pub fn browser_login_url(&self, code: &str) -> Option<String> {
+        let mut url = reqwest::Url::parse(&self.webapp).ok()?;
+        if url.scheme() != "https" {
+            return None;
+        }
+        let api = reqwest::Url::parse(&self.api)
+            .ok()?
+            .origin()
+            .ascii_serialization();
+        url.set_path(&format!("{}/login", url.path().trim_end_matches('/')));
+        {
+            let mut q = url.query_pairs_mut();
+            q.clear();
+            q.append_pair("handoff", "1")
+                .append_pair("code", code)
+                .append_pair("api", &api);
+            if self.sso.is_some() {
+                q.append_pair("sso", "1");
+            }
+        }
+        Some(url.into())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,11 +347,30 @@ pub fn parse_well_known(instance: &str, v: &Value) -> Result<Endpoints> {
         static_cdn: s("static_cdn"),
         webapp: s("webapp"),
         invite: s("invite"),
+        sso: parse_sso(&v["sso"]),
     };
     if !endpoints_are_safe(&e) {
         return Err(anyhow!("インスタンスの接続先が https / wss ではありません"));
     }
     Ok(e)
+}
+
+fn parse_sso(v: &Value) -> Option<Sso> {
+    if v["enabled"].as_bool() != Some(true) {
+        return None;
+    }
+    let text = |k: &str| v[k].as_str().map(str::trim).filter(|t| !t.is_empty());
+    // 提供元の名前があれば表示言語で組み立てる（button_label はサーバーの言語のまま届く）
+    let label = match (text("display_name"), text("button_label")) {
+        (Some(n), _) => tr!("{} でログイン", "Log in with {}", "使用 {} 登录", n),
+        (None, Some(l)) => l.to_string(),
+        (None, None) => tr!("SSO でログイン", "Log in with SSO", "使用 SSO 登录").to_string(),
+    };
+    Some(Sso {
+        // ボタンからはみ出さないよう、長すぎる文言は切る
+        label: label.chars().take(48).collect(),
+        enforced: v["enforced"].as_bool() == Some(true),
+    })
 }
 
 /// インスタンスの接続先を問い合わせる
@@ -435,5 +493,76 @@ mod tests {
             "https://fluxerusercontent.com/attachments/1/a.png"
         ));
         assert!(!Cdn::is_kept_icon("https://evil.example/avatars/1/a.png"));
+    }
+
+    /// 自前のサーバー（SSO 必須）の /.well-known/fluxer と同じ形
+    fn self_hosted_sso() -> Value {
+        json!({
+            "endpoints": {
+                "api": "https://chat.example.jp/api",
+                "api_public": "https://chat.example.jp/api",
+                "gateway": "wss://chat.example.jp/gateway",
+                "media": "https://chat.example.jp/media",
+                "static_cdn": "https://chat.example.jp",
+                "invite": "https://chat.example.jp/invite",
+                "webapp": "https://chat.example.jp"
+            },
+            "sso": {
+                "enabled": true,
+                "enforced": true,
+                "display_name": "Example Accounts",
+                "button_label": "Login with Example Accounts",
+                "redirect_uri": "https://chat.example.jp/auth/sso/callback"
+            }
+        })
+    }
+
+    #[test]
+    fn sso_settings_come_from_the_well_known() {
+        crate::i18n::set(crate::i18n::Lang::Ja);
+        let e = parse_well_known("chat.example.jp", &self_hosted_sso()).unwrap();
+        let sso = e.sso.clone().expect("SSO が有効");
+        assert!(sso.enforced);
+        assert_eq!(sso.label, "Example Accounts でログイン");
+        // 名前が無ければサーバーの文言、どちらも無ければ決まり文句
+        let mut v = self_hosted_sso();
+        v["sso"]["display_name"] = Value::Null;
+        assert_eq!(
+            parse_well_known("x", &v).unwrap().sso.unwrap().label,
+            "Login with Example Accounts"
+        );
+        v["sso"]["enabled"] = false.into();
+        assert_eq!(parse_well_known("x", &v).unwrap().sso, None);
+        // 公式（SSO の欄が無い）
+        let mut v = self_hosted_sso();
+        v.as_object_mut().unwrap().remove("sso");
+        assert_eq!(parse_well_known("x", &v).unwrap().sso, None);
+        // 保存した service.json（sso の欄が無い古いもの）も読める
+        let old = json!({"kind": "fluxer", "instance": "fluxer.app", "api": "https://fluxer.com/api",
+            "gateway": "wss://gateway.fluxer.com", "media": "https://fluxerusercontent.com"});
+        assert!(serde_json::from_value::<Service>(old).unwrap().is_fluxer());
+    }
+
+    #[test]
+    fn browser_login_url_matches_the_official_desktop_app() {
+        let e = parse_well_known("chat.example.jp", &self_hosted_sso()).unwrap();
+        assert_eq!(
+            e.browser_login_url("ABC123-DEF456").unwrap(),
+            "https://chat.example.jp/login?handoff=1&code=ABC123-DEF456&api=https%3A%2F%2Fchat.example.jp&sso=1"
+        );
+        // SSO の無いサーバーでは sso=1 を付けない。api は先頭（オリジン）だけ
+        let mut e = e;
+        e.sso = None;
+        e.webapp = "https://web.example.com/app/".into();
+        e.api = "https://api.example.com/api".into();
+        assert_eq!(
+            e.browser_login_url("X").unwrap(),
+            "https://web.example.com/app/login?handoff=1&code=X&api=https%3A%2F%2Fapi.example.com"
+        );
+        // Web 版が無い・https でない
+        e.webapp = String::new();
+        assert_eq!(e.browser_login_url("X"), None);
+        e.webapp = "http://web.example.com".into();
+        assert_eq!(e.browser_login_url("X"), None);
     }
 }

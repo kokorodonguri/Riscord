@@ -233,6 +233,61 @@ impl Root {
             if fluxer {
                 col = col.child(self.login_instance_row(busy, cx));
             }
+            let sso_only = if fluxer { self.login_sso_only() } else { None };
+            if let Some(name) = sso_only {
+                // パスワードでは入れないサーバー: ブラウザでのログインだけを出す
+                col = col
+                    .child(text(
+                        tr!(
+                            "このサーバーは「{}」でログインします。ボタンを押すとブラウザが開くので、そこでログインしてください。終わると Riscord も自動でログインします。",
+                            "This server uses \"{}\". The button opens your browser; log in there and Riscord logs in automatically.",
+                            "此服务器使用「{}」登录。按下按钮会打开浏览器，在那里登录后 Riscord 会自动登录。",
+                            name
+                        ),
+                        14.0,
+                        MUTED(),
+                    ))
+                    .child(div().h(z(16.0)))
+                    .child(match self.login_browser_button("sso_browser") {
+                        Some(b) => b.into_any_element(),
+                        // コードの期限が切れた: 作り直しはハンドオフの欄から
+                        None if a.login.handoff.as_ref().is_some_and(|h| h.ended.is_some()) => {
+                            text(
+                                tr!(
+                                    "ログイン用のコードの期限が切れました。「コードを作り直す」を押してください。",
+                                    "The login code expired. Press \"Regenerate code\".",
+                                    "登录代码已过期。请按「重新生成交接码」。"
+                                ),
+                                14.0,
+                                MUTED(),
+                            )
+                            .into_any_element()
+                        }
+                        None => div()
+                            .h(z(44.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(spinner(20.0))
+                            .into_any_element(),
+                    })
+                    .child(remember(
+                        tr!(
+                            "このPCにログイン情報を保存する",
+                            "Save login info on this PC",
+                            "在这台电脑上保存登录信息"
+                        ),
+                        a.remember,
+                        cx,
+                    ));
+                if let Some(n) = &a.login.notice {
+                    col = col.child(text(n.clone(), 14.0, MUTED()).mt(z(10.0)));
+                }
+                if let Some(e) = &a.login_error {
+                    col = col.child(text(e.clone(), 14.0, RED()).mt(z(10.0)));
+                }
+                return col;
+            }
             col = col
                 .child(label(if fluxer {
                     tr!("メールアドレス", "Email", "邮箱")
@@ -459,10 +514,59 @@ impl Root {
                 );
             }
             None => {
-                col = col.child(text(tr!("ログイン済みの Fluxer（Web 版・アプリ）で、このコードを入力して承認してください。パスワードの入力はいりません。", "In Fluxer where you're already logged in (web or app), enter this code and approve it. No password needed.", "在已登录的 Fluxer（网页版或应用）中输入此代码并批准。无需输入密码。"), 14.0, MUTED()));
+                if let Some(b) = self.login_browser_button("handoff_browser") {
+                    col = col.child(b).child(div().h(z(12.0))).child(text(
+                        tr!(
+                            "ボタンを押すとブラウザが開きます。ブラウザでログインして承認すると、Riscord も自動でログインします。ログイン済みの Fluxer でこのコードを入力して承認しても構いません。",
+                            "The button opens your browser. Log in there and approve, and Riscord logs in too. You can also enter this code in Fluxer where you're already logged in.",
+                            "按下按钮会打开浏览器。在浏览器中登录并批准后，Riscord 也会自动登录。也可以在已登录的 Fluxer 中输入此代码并批准。"
+                        ),
+                        14.0,
+                        MUTED(),
+                    ));
+                } else {
+                    col = col.child(text(tr!("ログイン済みの Fluxer（Web 版・アプリ）で、このコードを入力して承認してください。パスワードの入力はいりません。", "In Fluxer where you're already logged in (web or app), enter this code and approve it. No password needed.", "在已登录的 Fluxer（网页版或应用）中输入此代码并批准。无需输入密码。"), 14.0, MUTED()));
+                }
             }
         }
         col
+    }
+
+    /// Fluxer: ブラウザでログインして、今のハンドオフのコードを承認してもらうボタン。
+    /// SSO のサーバーでは提供元の名前で出す（例: Kairun Accounts でログイン）。コードがまだ無ければ None
+    fn login_browser_button(&self, id: &'static str) -> Option<Stateful<Div>> {
+        let h = self.app.login.handoff.as_ref()?;
+        if h.ended.is_some() {
+            return None;
+        }
+        let url = h.browser.clone()?;
+        let label: SharedString = match &h.sso {
+            Some(sso) => sso.label.clone().into(),
+            None => tr!(
+                "ブラウザでログイン",
+                "Log in in the browser",
+                "在浏览器中登录"
+            )
+            .into(),
+        };
+        Some(
+            fill_button(id, label, BLURPLE(), Color32::WHITE, true)
+                .w_full()
+                .h(z(44.0))
+                .on_click(move |_, _, cx| crate::app::open_link(cx, &url)),
+        )
+    }
+
+    /// このサーバーは SSO でしかログインできない（パスワードの欄を出しても入れない）
+    fn login_sso_only(&self) -> Option<String> {
+        let h = self.app.login.handoff.as_ref()?;
+        if h.instance != self.app.login_instance() {
+            return None;
+        }
+        h.sso
+            .as_ref()
+            .filter(|s| s.enforced)
+            .map(|s| s.label.clone())
     }
 
     /// 右側: QR コード（スマホの Discord アプリで読み取る）

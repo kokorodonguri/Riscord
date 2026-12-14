@@ -5053,7 +5053,11 @@ impl App {
         if let Some(h) = self.login.handoff.as_mut() {
             while let Ok(e) = h.rx.try_recv() {
                 match e {
-                    LoginEvent::HandoffCode(c) => h.code = Some(c),
+                    LoginEvent::HandoffCode { code, browser, sso } => {
+                        h.code = Some(code);
+                        h.browser = browser;
+                        h.sso = sso;
+                    }
                     LoginEvent::QrEnded(m) | LoginEvent::Error(m) => h.ended = Some(m),
                     LoginEvent::FluxerToken {
                         token: t,
@@ -5867,6 +5871,10 @@ pub struct HandoffSession {
     pub ended: Option<String>,
     /// どのインスタンスのコードか（インスタンスを変えたら作り直す）
     pub instance: String,
+    /// ブラウザでログインしてこのコードを承認する URL
+    pub browser: Option<String>,
+    /// サーバーのシングルサインオン（ボタンの文言・SSO 必須か）
+    pub sso: Option<crate::service::Sso>,
 }
 
 impl HandoffSession {
@@ -5878,6 +5886,8 @@ impl HandoffSession {
             code: None,
             ended: None,
             instance,
+            browser: None,
+            sso: None,
         }
     }
 }

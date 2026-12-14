@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use crate::model::{
     self, Channel, Embed, Guild, Member, Message, Presence, ProfileData, Role, User, VoiceState,
 };
-use crate::voice::{VoiceCtl, VoiceSession};
+use crate::voice::VoiceCtl;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -2707,7 +2707,11 @@ async fn voice_task(
     mut rx: UnboundedReceiver<VoiceMsg>,
     ctl: Arc<VoiceCtl>,
 ) {
-    let mut session: Option<VoiceSession> = None;
+    let mut session: Option<crate::voice::Session> = None;
+    let fluxer = api.cdn.fluxer;
+    // Fluxer の VC の接続 ID。抜ける・移る・ミュートを変えるときの op 4 に付ける
+    // （付けないと別の接続を開いてしまう）
+    let mut connection: Option<String> = None;
     let mut stream = {
         let (tx, ctl2, v_tx) = (tx.clone(), ctl.clone(), v_tx.clone());
         let waker = crate::wake::Waker::new(move |d| match d {
@@ -2775,10 +2779,10 @@ async fn voice_task(
                 if let Some(s) = &mut session {
                     s.leave();
                 }
-                let _ = gw_tx.send(voice_state_payload(
-                    guild_id.as_deref(),
-                    Some(&channel_id),
-                    &ctl,
+                let _ = gw_tx.send(with_connection(
+                    fluxer,
+                    connection.as_deref(),
+                    voice_state_payload(guild_id.as_deref(), Some(&channel_id), &ctl),
                 ));
                 tx.send(Event::Voice(VoiceStatus::Connecting {
                     guild_id: guild_id.clone(),
@@ -2801,8 +2805,13 @@ async fn voice_task(
                     task.abort();
                 }
                 if let Some(t) = target.take() {
-                    let _ = gw_tx.send(voice_state_payload(t.guild_id.as_deref(), None, &ctl));
+                    let _ = gw_tx.send(with_connection(
+                        fluxer,
+                        connection.as_deref(),
+                        voice_state_payload(t.guild_id.as_deref(), None, &ctl),
+                    ));
                 }
+                connection = None;
                 if let Some(s) = &mut session {
                     s.leave();
                 }
@@ -2814,7 +2823,11 @@ async fn voice_task(
                 }
                 stream.stop_all();
                 if let Some(t) = target.take() {
-                    let _ = gw_tx.send(voice_state_payload(t.guild_id.as_deref(), None, &ctl));
+                    let _ = gw_tx.send(with_connection(
+                        fluxer,
+                        connection.as_deref(),
+                        voice_state_payload(t.guild_id.as_deref(), None, &ctl),
+                    ));
                 }
                 if let Some(s) = &mut session {
                     s.leave();
@@ -2824,15 +2837,17 @@ async fn voice_task(
             }
             VoiceMsg::Flags => {
                 if let Some(t) = &target {
-                    let _ = gw_tx.send(voice_state_payload(
-                        t.guild_id.as_deref(),
-                        Some(&t.channel_id),
-                        &ctl,
+                    let _ = gw_tx.send(with_connection(
+                        fluxer,
+                        connection.as_deref(),
+                        voice_state_payload(t.guild_id.as_deref(), Some(&t.channel_id), &ctl),
                     ));
                 }
             }
             VoiceMsg::Ready(sid) => {
                 gateway_session = sid;
+                // 一からログインし直した: 前のセッションの VC の接続は無くなっている
+                connection = None;
                 let Some(t) = &target else { continue };
                 if t.connected {
                     // 前のセッションごと VC の接続は切れている（Discord 側では古いセッションの状態が消える）。
@@ -2854,10 +2869,10 @@ async fn voice_task(
                     // 入ろうとしている途中: 自分で押した操作なので、新しいセッションで頼み直す
                     // （前のセッションで送った op 4 は無効になっている）
                     session_id = None;
-                    let _ = gw_tx.send(voice_state_payload(
-                        t.guild_id.as_deref(),
-                        Some(&t.channel_id),
-                        &ctl,
+                    let _ = gw_tx.send(with_connection(
+                        fluxer,
+                        connection.as_deref(),
+                        voice_state_payload(t.guild_id.as_deref(), Some(&t.channel_id), &ctl),
                     ));
                 }
             }
@@ -2887,6 +2902,12 @@ async fn voice_task(
                     continue;
                 }
                 session_id = sid.map(String::from);
+                if fluxer {
+                    connection = match d["channel_id"].as_str() {
+                        None => None,
+                        Some(_) => d["connection_id"].as_str().map(String::from).or(connection),
+                    };
+                }
                 match d["channel_id"].as_str() {
                     // 抜けた・切断された
                     None => {
@@ -2925,12 +2946,63 @@ async fn voice_task(
             }
             VoiceMsg::Server(d) => {
                 let Some(t) = &mut target else { continue };
-                let (Some(endpoint), Some(token), Some(sid)) =
-                    (d["endpoint"].as_str(), d["token"].as_str(), &session_id)
-                else {
-                    continue;
+                if fluxer {
+                    if let Some(c) = d["connection_id"].as_str() {
+                        connection = Some(c.to_string());
+                    }
+                }
+                let begun = if fluxer {
+                    // Fluxer: LiveKit の endpoint と token（session_id は使わない）
+                    let (Some(endpoint), Some(token)) =
+                        (d["endpoint"].as_str(), d["token"].as_str())
+                    else {
+                        if d["p2p"].as_bool() == Some(true) {
+                            tx.send(Event::Voice(VoiceStatus::Error(
+                                tr!(
+                                    "Fluxer の P2P 通話にはまだ対応していません",
+                                    "Fluxer peer-to-peer calls aren't supported yet",
+                                    "暂不支持 Fluxer 的点对点通话"
+                                )
+                                .into(),
+                            )));
+                        }
+                        continue;
+                    };
+                    #[cfg(feature = "fluxer-voice")]
+                    {
+                        let s = session
+                            .get_or_insert_with(|| crate::voice::Session::fluxer(ctl.clone()));
+                        s.begin_connect_fluxer(endpoint, token, d["e2ee_key"].as_str())
+                    }
+                    #[cfg(not(feature = "fluxer-voice"))]
+                    {
+                        let _ = (endpoint, token);
+                        Err(anyhow::anyhow!(
+                            "{}",
+                            tr!(
+                                "このビルドでは Fluxer のボイスチャットを使えません",
+                                "Fluxer voice chat isn't available in this build",
+                                "此版本无法使用 Fluxer 语音聊天"
+                            )
+                        ))
+                    }
+                } else {
+                    let (Some(endpoint), Some(token), Some(sid)) =
+                        (d["endpoint"].as_str(), d["token"].as_str(), &session_id)
+                    else {
+                        continue;
+                    };
+                    let s =
+                        session.get_or_insert_with(|| crate::voice::Session::discord(ctl.clone()));
+                    s.begin_connect_discord(
+                        t.guild_id.as_deref(),
+                        &t.channel_id,
+                        endpoint,
+                        sid,
+                        token,
+                        &me_id,
+                    )
                 };
-                let s = session.get_or_insert_with(|| VoiceSession::new(ctl.clone()));
                 connect_gen += 1;
                 if let Some(task) = connecting_task.take() {
                     task.abort();
@@ -2938,14 +3010,7 @@ async fn voice_task(
                 let gen = connect_gen;
                 // つながるまで（songbird は最長で 10 秒 × 5 回）ここで待つと、抜ける・ミュートなどの操作と
                 // 20ms ごとの送信の切り替えが止まるので、別のタスクで待って結果を Connected で受け取る
-                let result = match s.begin_connect(
-                    t.guild_id.as_deref(),
-                    &t.channel_id,
-                    endpoint,
-                    sid,
-                    token,
-                    &me_id,
-                ) {
+                let result = match begun {
                     Ok(connecting) => {
                         let v_tx = v_tx.clone();
                         if let Some(old) = connecting_task.take() {
@@ -3000,13 +3065,26 @@ async fn voice_task(
                         stream.stop_all();
                         s.leave();
                         tx.send(Event::Voice(VoiceStatus::Error(e)));
-                        let _ = gw_tx.send(voice_state_payload(t.guild_id.as_deref(), None, &ctl));
+                        let _ = gw_tx.send(with_connection(
+                            fluxer,
+                            connection.as_deref(),
+                            voice_state_payload(t.guild_id.as_deref(), None, &ctl),
+                        ));
+                        connection = None;
                         target = None;
                     }
                 }
             }
         }
     }
+}
+
+/// Fluxer の op 4 に、今の VC の接続 ID を付ける（Discord と、まだ接続が無いときはそのまま）
+fn with_connection(fluxer: bool, connection: Option<&str>, mut payload: Value) -> Value {
+    if let (true, Some(c)) = (fluxer, connection) {
+        payload["d"]["connection_id"] = c.into();
+    }
+    payload
 }
 
 /// 自分の VOICE_STATE_UPDATE が、このクライアントのセッションのものか。
@@ -3018,7 +3096,6 @@ fn voice_state_is_ours(state_session: Option<&str>, gateway_session: Option<&str
     }
 }
 
-/// サーバー一覧と DM 一覧を取る（接続時と、一から identify し直したとき）
 /// 参加しているサーバーの一覧。Fluxer は owner（自分がオーナーか）を返さないので owner_id から決める
 async fn my_guilds(api: &Api, me: &str) -> Result<Vec<Guild>> {
     if !api.cdn.fluxer {
@@ -3036,6 +3113,7 @@ async fn my_guilds(api: &Api, me: &str) -> Result<Vec<Guild>> {
         .collect())
 }
 
+/// サーバー一覧と DM 一覧を取る（接続時と、一から identify し直したとき）
 async fn load_lists(api: Api, tx: Tx, me: String) {
     match my_guilds(&api, &me).await {
         Ok(g) => {
@@ -4423,6 +4501,22 @@ mod tests {
             assert_eq!(extra["relationships"][0]["user"]["username"], "friend");
             assert_eq!(extra["read_state"]["entries"][0]["id"], "c");
         });
+    }
+
+    #[test]
+    fn fluxer_voice_state_carries_the_connection_id() {
+        let ctl = VoiceCtl::default();
+        let leave = voice_state_payload(Some("g"), None, &ctl);
+        // Discord・まだ接続が無いときは付けない（付けずに送ると Fluxer では新しい接続になる）
+        assert!(with_connection(false, Some("c1"), leave.clone())["d"]
+            .get("connection_id")
+            .is_none());
+        assert!(with_connection(true, None, leave.clone())["d"]
+            .get("connection_id")
+            .is_none());
+        let sent = with_connection(true, Some("c1"), leave);
+        assert_eq!(sent["d"]["connection_id"], "c1");
+        assert!(sent["d"]["channel_id"].is_null());
     }
 
     #[test]

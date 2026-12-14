@@ -984,6 +984,87 @@ impl EventHandler for Receiver {
 
 // ---- セッション ----
 
+#[cfg(feature = "fluxer-voice")]
+#[path = "voice_livekit.rs"]
+mod livekit_session;
+
+/// 通話 1 つ分。Discord（songbird）か Fluxer（LiveKit）
+pub enum Session {
+    Discord(VoiceSession),
+    #[cfg(feature = "fluxer-voice")]
+    Fluxer(livekit_session::LkSession),
+}
+
+impl Session {
+    pub fn discord(ctl: Arc<VoiceCtl>) -> Self {
+        Session::Discord(VoiceSession::new(ctl))
+    }
+
+    #[cfg(feature = "fluxer-voice")]
+    pub fn fluxer(ctl: Arc<VoiceCtl>) -> Self {
+        Session::Fluxer(livekit_session::LkSession::new(ctl))
+    }
+
+    /// Discord のボイスサーバーにつなぎ始める（VoiceSession::begin_connect）
+    pub fn begin_connect_discord(
+        &mut self,
+        guild_id: Option<&str>,
+        channel_id: &str,
+        endpoint: &str,
+        session_id: &str,
+        token: &str,
+        user_id: &str,
+    ) -> Result<futures_util::future::BoxFuture<'static, Result<()>>> {
+        use futures_util::FutureExt as _;
+        match self {
+            Session::Discord(s) => Ok(s
+                .begin_connect(guild_id, channel_id, endpoint, session_id, token, user_id)?
+                .boxed()),
+            #[cfg(feature = "fluxer-voice")]
+            Session::Fluxer(_) => anyhow::bail!("Fluxer の通話に Discord の接続先が届いた"),
+        }
+    }
+
+    /// Fluxer（LiveKit）のルームにつなぎ始める
+    #[cfg(feature = "fluxer-voice")]
+    pub fn begin_connect_fluxer(
+        &mut self,
+        endpoint: &str,
+        token: &str,
+        e2ee_key: Option<&str>,
+    ) -> Result<futures_util::future::BoxFuture<'static, Result<()>>> {
+        use futures_util::FutureExt as _;
+        match self {
+            Session::Fluxer(s) => Ok(s.begin_connect(endpoint, token, e2ee_key)?.boxed()),
+            Session::Discord(_) => anyhow::bail!("Discord の通話に Fluxer の接続先が届いた"),
+        }
+    }
+
+    pub fn finish_connect(&mut self) {
+        match self {
+            Session::Discord(s) => s.finish_connect(),
+            #[cfg(feature = "fluxer-voice")]
+            Session::Fluxer(s) => s.finish_connect(),
+        }
+    }
+
+    pub fn leave(&mut self) {
+        match self {
+            Session::Discord(s) => s.leave(),
+            #[cfg(feature = "fluxer-voice")]
+            Session::Fluxer(s) => s.leave(),
+        }
+    }
+
+    pub fn tick(&mut self) {
+        match self {
+            Session::Discord(s) => s.tick(),
+            #[cfg(feature = "fluxer-voice")]
+            Session::Fluxer(s) => s.tick(),
+        }
+    }
+}
+
 pub struct VoiceSession {
     driver: Driver,
     ctl: Arc<VoiceCtl>,

@@ -718,6 +718,8 @@ pub struct App {
     pub waved: HashSet<String>,
     /// 脱退の確認を出しているサーバー
     pub confirm_leave: Option<String>,
+    /// サポートサーバーへの参加（src/app/support.rs）
+    pub support: Support,
 
     pub settings: Settings,
     pub stickers: HashMap<String, StickerState>,
@@ -2090,6 +2092,7 @@ impl App {
                 Event::Guilds(g) => {
                     self.guilds = g;
                     self.apply_guild_order();
+                    self.support_check();
                 }
                 Event::Dms(mut d) => {
                     // 一覧の取得中に届いたイベントを、古い一覧で消さない
@@ -3018,6 +3021,10 @@ impl App {
         // 結果を自分で扱うもの（失敗の知らせ方もそれぞれ）
         if self.is_role_admin_request(id) {
             self.role_admin_result(id, result);
+            return;
+        }
+        if self.is_support_request(id) {
+            self.support_result(id, result);
             return;
         }
         if self.is_moderation_request(id) {
@@ -6078,11 +6085,13 @@ mod pins;
 #[cfg(test)]
 mod regression_tests;
 mod search;
+mod support;
 mod threads;
 pub use commands::*;
 pub use jump::*;
 pub use pins::*;
 pub use search::*;
+pub use support::Support;
 pub use threads::*;
 
 /// チャット右側の枠に出すもの（メンバー一覧・DM のプロフィールの代わり）

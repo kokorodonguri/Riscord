@@ -427,6 +427,74 @@ impl Root {
         Some(modal("leave_modal", content, close, 170).into_any_element())
     }
 
+    /// サポートサーバーに参加するか（Discord で初めてログインしたとき一度だけ）
+    pub fn support_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let name = self.app.support.prompt.clone()?;
+        let w = (self.app.screen_w - 56.0).clamp(0.0, 440.0);
+        let content = card(SIDEBAR(), BORDER(), 8.0)
+            .part(Part::DialogBox)
+            .p(z(20.0))
+            .w(z(w))
+            .flex()
+            .flex_col()
+            .child(medium(
+                tr!(
+                    "「{name}」に参加しますか？",
+                    "Join \"{name}\"?",
+                    "加入“{name}”吗？",
+                ),
+                20.0,
+                WHITE(),
+            ))
+            .child(
+                text(
+                    tr!(
+                        "Riscord のサポートサーバーです。不具合の報告や質問、新しい版のお知らせはここで行っています。参加しなくても Riscord はそのまま使えます。あとから設定の「バージョン」でも参加できます。",
+                        "This is Riscord's support server, for bug reports, questions and release news. Riscord works the same whether you join or not. You can also join later from Settings → Version.",
+                        "这是 Riscord 的支持服务器，用于报告问题、提问以及发布新版本通知。不加入也可以照常使用 Riscord。之后也可以在设置的“版本”中加入。"
+                    ),
+                    15.0,
+                    TEXT(),
+                )
+                .mt(z(8.0)),
+            )
+            .child(
+                div()
+                    .mt(z(20.0))
+                    .flex()
+                    .justify_end()
+                    .gap(z(8.0))
+                    .child(
+                        text_button("support_no", tr!("参加しない", "No thanks", "不加入"))
+                            .min_w(z(96.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app.support_decline();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        fill_button(
+                            "support_ok",
+                            tr!("参加する", "Join", "加入"),
+                            BLURPLE(),
+                            Color32::WHITE,
+                            true,
+                        )
+                        .min_w(z(96.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app.support_join();
+                            cx.notify();
+                        })),
+                    ),
+            );
+        // 外側を押して閉じたときは答えていないので、次に起動したときにまた聞く
+        let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.app.support.prompt = None;
+            cx.notify();
+        });
+        Some(modal("support_modal", content, close, 170).into_any_element())
+    }
+
     /// 着信（DM 通話で呼ばれている）
     pub fn incoming_call(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let a = &self.app;

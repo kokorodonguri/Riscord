@@ -1753,6 +1753,7 @@ impl Root {
                 && self.app.switcher.is_none()
                 && self.app.pending_delete.is_none()
                 && self.app.confirm_leave.is_none()
+                && self.app.support.prompt.is_none()
                 && self.app.popup.is_none()
                 && self.image_preview.is_none()
             {

@@ -373,6 +373,7 @@ impl Root {
         v.extend(self.voice_invite_dialog(cx));
         v.extend(self.voice_activity_dialog(cx));
         v.extend(self.leave_dialog(cx));
+        v.extend(self.support_dialog(cx));
         if self.app.settings_open {
             v.push(self.settings_modal(window, cx).into_any_element());
         }

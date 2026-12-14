@@ -915,9 +915,34 @@ impl Root {
             section(3, tr!("バージョン", "Version", "版本"))
                 .child(row(version, Some(state), div()))
                 .child(Self::commits_rows())
+                .children(self.support_row(cx))
                 .into_any_element(),
         );
         pages
+    }
+
+    /// サポートサーバーに参加する（Discord のときだけ）
+    fn support_row(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.app.service.is_fluxer() {
+            return None;
+        }
+        Some(row(
+            tr!("サポートサーバー", "Support Server", "支持服务器"),
+            Some(
+                tr!(
+                    "不具合の報告・質問・新しい版のお知らせ",
+                    "Bug reports, questions and release news",
+                    "问题报告、提问和新版本通知"
+                )
+                .into(),
+            ),
+            button("support_join", tr!("参加する", "Join", "加入"), false).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.app.support_join();
+                    cx.notify();
+                },
+            )),
+        ))
     }
 
     /// GitHub の main に来た新しいコミット（src/commits.rs）

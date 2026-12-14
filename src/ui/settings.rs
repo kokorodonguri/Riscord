@@ -838,6 +838,18 @@ impl Root {
                 ));
         }
         pages.push(s0.into_any_element());
+        let usage_on = self.app.settings.usage_stats;
+        pages.push(section(1, tr!("利用統計", "Usage statistics", "使用统计"))
+            .child(row(
+                tr!("匿名の利用統計を送信", "Share anonymous usage statistics", "发送匿名使用统计"),
+                Some(tr!("既定でオンです。日別・月別の利用端末数を集計するため、月ごとに変わるランダムな識別子を送信します。Discord の情報やメッセージは送りません。", "On by default. Shares a randomly generated identifier that changes monthly to count daily and monthly active devices. Discord account information and messages are not sent.", "默认开启。发送每月变化的随机标识符，以统计每日和每月活跃设备数。不会发送 Discord 账号信息或消息。").into()),
+                toggle_switch("usage_stats_switch", usage_on).on_click(cx.listener(move |this, _, _, cx| {
+                    this.app.settings.usage_stats = !usage_on;
+                    this.app.save_settings();
+                    crate::usage::set_enabled(!usage_on);
+                    cx.notify();
+                })),
+            )).into_any_element());
         let on = self.app.settings.show_activity;
         pages.push(
             section(1, tr!("アクティビティ", "Activity", "活动"))

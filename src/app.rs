@@ -898,6 +898,9 @@ impl App {
     /// profile = このアカウントのプロファイル（None は既定）。分割表示では画面ごとに違う
     pub fn new(waker: Waker, profile: Option<String>) -> Self {
         let settings = load_settings(profile.as_deref());
+        if settings.usage_stats && !crate::demo::enabled() && !cfg!(test) {
+            crate::usage::set_enabled(true);
+        }
         let mut app = App {
             waker,
             screen_w: 1200.0,

@@ -1,0 +1,15 @@
+[Unit]
+Description=Riscord usage counter
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/riscord-usage/server.py serve
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/riscord-usage
+UMask=0077
+
+[Install]
+WantedBy=default.target

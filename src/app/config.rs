@@ -158,6 +158,8 @@ pub struct Settings {
     /// チャンネル一覧・メンバー一覧の横幅（境界をドラッグして変える。0 は既定の幅）
     pub channel_pane_width: f32,
     pub member_pane_width: f32,
+    /// 利用統計の送信
+    pub usage_stats: bool,
 }
 
 impl Settings {
@@ -205,6 +207,7 @@ impl Default for Settings {
             hide_muted_guilds: Default::default(),
             channel_pane_width: PANE_DEFAULT,
             member_pane_width: PANE_DEFAULT,
+            usage_stats: true,
         }
     }
 }

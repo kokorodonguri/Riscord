@@ -33,6 +33,7 @@ mod theme;
 mod translator;
 mod ui;
 mod update;
+mod usage;
 mod video;
 mod voice;
 mod wake;

@@ -17,6 +17,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # LiveKit の libwebrtc が同梱する libc++ のビルドには Clang 21 が必要。
+      - name: Install Clang 21
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/$(. /etc/os-release && echo "$VERSION_CODENAME")/ llvm-toolchain-$(. /etc/os-release && echo "$VERSION_CODENAME")-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get update
+          sudo apt-get install -y clang-21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
+
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -87,6 +97,17 @@ jobs:
             echo "タグ $GITHUB_REF_NAME と Cargo.toml の version ($v) が違います"
             exit 1
           fi
+
+      # LiveKit の libwebrtc が同梱する libc++ のビルドには Clang 21 が必要。
+      - name: Install Clang 21
+        if: runner.os == 'Linux'
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/$(. /etc/os-release && echo "$VERSION_CODENAME")/ llvm-toolchain-$(. /etc/os-release && echo "$VERSION_CODENAME")-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get update
+          sudo apt-get install -y clang-21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'

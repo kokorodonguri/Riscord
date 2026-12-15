@@ -7907,7 +7907,7 @@ dependencies = [
 
 [[package]]
 name = "riscord"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -7955,7 +7955,7 @@ dependencies = [
 
 [[package]]
 name = "riscord-core"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "async-trait",

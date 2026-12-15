@@ -130,6 +130,12 @@ jobs:
 
       # 署名して配る実行ファイルを作るジョブなので rust-cache は使わない（他の実行が書いたキャッシュを成果物に混ぜない）
 
+      # 配布版 libwebrtc は静的 CRT なので、C++ ブリッジと他のネイティブ依存も揃える。
+      - name: Use static CRT on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
+
       - name: Build
         env:
           RISCORD_UPDATE_PUBLIC_KEY: ${{ vars.RISCORD_UPDATE_PUBLIC_KEY }}

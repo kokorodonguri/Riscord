@@ -3,6 +3,15 @@
 #[macro_use]
 #[path = "../../../src/i18n.rs"]
 pub mod i18n;
+#[path = "../../../src/altcha.rs"]
+mod altcha;
+#[path = "../../../src/service.rs"]
+mod service;
+mod profile {
+    pub fn account_dir(_: Option<&str>) -> std::path::PathBuf {
+        std::path::PathBuf::new()
+    }
+}
 #[path = "../../../src/login.rs"]
 pub mod login;
 #[path = "../../../src/model.rs"]

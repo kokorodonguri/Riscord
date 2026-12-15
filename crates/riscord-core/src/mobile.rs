@@ -212,8 +212,8 @@ impl Client {
                 *self.login_cancel.lock().unwrap() = Some(cancel);
                 rx
             }
-            "mfa" => crate::login::mfa(&waker, text(args, "ticket"), text(args, "code")),
-            _ => crate::login::password(&waker, text(args, "email"), text(args, "password")),
+            "mfa" => crate::login::mfa(&waker, None, text(args, "ticket"), text(args, "code")),
+            _ => crate::login::password(&waker, None, text(args, "email"), text(args, "password")),
         };
         let weak = Arc::downgrade(self);
         std::thread::spawn(move || {
@@ -232,6 +232,10 @@ impl Client {
                     }
                     LoginEvent::QrEnded(error) | LoginEvent::Error(error) => {
                         json!({"t":"ERROR","d":{"message":error}})
+                    }
+                    LoginEvent::Notice(message) => json!({"t":"ERROR","d":{"message":message}}),
+                    LoginEvent::FluxerToken { .. } | LoginEvent::HandoffCode { .. } => {
+                        json!({"t":"ERROR","d":{"message":"Fluxer login is not supported on Android"}})
                     }
                 });
             }

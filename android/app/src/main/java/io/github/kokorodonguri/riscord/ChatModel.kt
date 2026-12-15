@@ -142,8 +142,9 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
         val token = try { withContext(Dispatchers.IO) { tokenGate.store { store.load() } } } catch (e: Exception) {
             if (e is CancellationException) throw e
             currentCoroutineContext().ensureActive()
-            tokenGate.ifCurrent(restoreGeneration) { store.clear() }
-            state.update { it.copy(error = tr("保存済みログインを読み込めませんでした。ログインし直してください。","Couldn't load your saved login. Please log in again.","无法读取已保存的登录信息。请重新登录。")) }
+            tokenGate.ifCurrent(restoreGeneration) {
+                state.update { it.copy(error = tr("保存済みログインを読み込めませんでした。アプリを再起動するか、ログインし直してください。","Couldn't load your saved login. Restart the app or log in again.","无法读取已保存的登录信息。请重启应用或重新登录。")) }
+            }
             return
         } ?: return
         state.update { it.copy(restoring = true, connection = "接続中") }
@@ -592,7 +593,7 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
         if(session!=handle || state.value.me?.optString("id")!=owner) return@sendingTask
         state.update {old->
             val sameEdit=old.channel?.optString("id")==message.optString("channel_id") && old.editing?.optString("id")==message.optString("id") && old.editDraft==s.editDraft
-            old.copy(sending=false,editing=if(sameEdit) null else old.editing,editDraft=if(sameEdit) "" else old.editDraft,messages=old.messages.map {if(it.optString("id")==updated.optString("id")) updated else it})
+            old.copy(sending=false,editing=if(sameEdit) null else old.editing,editDraft=if(sameEdit) "" else old.editDraft,messages=if(old.channel?.optString("id")==message.optString("channel_id")) old.messages.map {if(it.optString("id")==updated.optString("id")) updated else it} else old.messages)
         }
     }
     /** ファイルの中身は Kotlin 側で読まず、開いた fd を Rust へ渡す。 */

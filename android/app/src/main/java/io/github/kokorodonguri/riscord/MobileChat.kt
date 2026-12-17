@@ -38,9 +38,12 @@ import java.time.Duration
     val scope=rememberCoroutineScope()
     var followLatest by rememberSaveable(id) {mutableStateOf(true)}
     val nearBottom by remember {derivedStateOf {list.firstVisibleItemIndex==0 && list.firstVisibleItemScrollOffset<80}}
-    var selected by remember(id) {mutableStateOf<JSONObject?>(null)}
-    var deleting by remember {mutableStateOf<JSONObject?>(null)}
-    var info by remember {mutableStateOf(false)}
+    // 作り直し後も残るよう、開いているシートやダイアログはメッセージ ID で持つ
+    var selectedId by rememberSaveable(id) {mutableStateOf<String?>(null)}
+    var deletingId by rememberSaveable(id) {mutableStateOf<String?>(null)}
+    val selected=selectedId?.let {m->s.messages.firstOrNull {it.optString("id")==m}}
+    val deleting=deletingId?.let {m->s.messages.firstOrNull {it.optString("id")==m}}
+    var info by rememberSaveable(id) {mutableStateOf(false)}
     val focus=remember {FocusRequester()}
     val focusManager=LocalFocusManager.current
     val keyboard=LocalSoftwareKeyboardController.current
@@ -83,7 +86,7 @@ import java.time.Duration
                     val grouped=!dateChanged && message.optJSONObject("referenced_message")==null && older?.optJSONObject("author")?.optString("id")==message.optJSONObject("author")?.optString("id") && runCatching {Duration.between(messageInstant(older!!),messageInstant(message)).seconds in 0..300}.getOrDefault(false)
                     Column {
                         if(dateChanged) DateDivider(messageDate(message))
-                        MobileMessage(message,grouped,{focusManager.clearFocus();keyboard?.hide();selected=message},{model.toggleReaction(message,it)},s.pendingPollVotes.contains("${message.optString("channel_id")}:${message.optString("id")}"),{model.togglePollVote(message,it)})
+                        MobileMessage(message,grouped,{focusManager.clearFocus();keyboard?.hide();selectedId=message.optString("id")},{model.toggleReaction(message,it)},s.pendingPollVotes.contains("${message.optString("channel_id")}:${message.optString("id")}"),{model.togglePollVote(message,it)})
                     }
                 }
                 item("older") {
@@ -107,8 +110,8 @@ import java.time.Duration
         }
         MessageComposer(s,model,focus,onPickAttachment)
     }
-    selected?.let {message->MessageActions(message,s.me?.optString("id").orEmpty(),onDismiss={selected=null},onReply={model.reply(message);selected=null},onEdit={model.beginEdit(message);selected=null},onDelete={deleting=message;selected=null},onReact={model.react(message,it);selected=null})}
-    deleting?.let {message->AlertDialog(onDismissRequest={deleting=null},title={Text(tr("メッセージを削除","Delete message","删除消息"))},text={Text(tr("このメッセージを削除します。元に戻せません。","This message will be deleted. This can't be undone.","将删除这条消息。此操作无法撤销。"))},confirmButton={TextButton(onClick={model.delete(message);deleting=null}) {Text(tr("削除","Delete","删除"),color=MaterialTheme.colorScheme.error)}},dismissButton={TextButton(onClick={deleting=null}) {Text(tr("キャンセル","Cancel","取消"))}})}
+    selected?.let {message->MessageActions(message,s.me?.optString("id").orEmpty(),onDismiss={selectedId=null},onReply={model.reply(message);selectedId=null},onEdit={model.beginEdit(message);selectedId=null},onDelete={deletingId=message.optString("id");selectedId=null},onReact={model.react(message,it);selectedId=null})}
+    deleting?.let {message->AlertDialog(onDismissRequest={deletingId=null},title={Text(tr("メッセージを削除","Delete message","删除消息"))},text={Text(tr("このメッセージを削除します。元に戻せません。","This message will be deleted. This can't be undone.","将删除这条消息。此操作无法撤销。"))},confirmButton={TextButton(onClick={model.delete(message);deletingId=null}) {Text(tr("削除","Delete","删除"),color=MaterialTheme.colorScheme.error)}},dismissButton={TextButton(onClick={deletingId=null}) {Text(tr("キャンセル","Cancel","取消"))}})}
     if(info) ModalBottomSheet(onDismissRequest={info=false},containerColor=MobileRaised) {
         Column(Modifier.fillMaxWidth().padding(horizontal=24.dp).padding(bottom=32.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
             if(dm) MobileAvatar(channelUser(channel),56.dp) else MobileIcon(Glyph.Hash,modifier=Modifier.size(36.dp),tint=MobileMuted)
@@ -128,7 +131,7 @@ import java.time.Duration
 @Composable private fun MobileMessage(message:JSONObject,grouped:Boolean,onLongPress:()->Unit,onReaction:(JSONObject)->Unit,pollPending:Boolean,onPollVote:(Int)->Unit) {
     val author=message.optJSONObject("author") ?: JSONObject()
     val context=LocalContext.current
-    Row(Modifier.fillMaxWidth().combinedClickable(onClick={},onLongClick=onLongPress,onLongClickLabel=tr("メッセージ操作","Message actions","消息操作")).padding(start=12.dp,end=16.dp,top=if(grouped) 2.dp else 12.dp,bottom=2.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+    Row(Modifier.fillMaxWidth().combinedClickable(onClick=onLongPress,onClickLabel=tr("メッセージ操作","Message actions","消息操作"),onLongClick=onLongPress,onLongClickLabel=tr("メッセージ操作","Message actions","消息操作")).padding(start=12.dp,end=16.dp,top=if(grouped) 2.dp else 12.dp,bottom=2.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
         if(grouped) Spacer(Modifier.width(38.dp)) else MobileAvatar(author,38.dp)
         Column(Modifier.weight(1f)) {
             message.optJSONObject("referenced_message")?.let {referenced->
@@ -248,7 +251,15 @@ private fun richMessage(text:String):AnnotatedString=buildAnnotatedString {
     val editing=s.editing!=null
     val text=if(editing) s.editDraft else s.drafts[id].orEmpty()
     val attachment=s.attachments[id]
-    val change:(String)->Unit=if(editing) model::editDraft else model::draft
+    val push:(String)->Unit=if(editing) model::editDraft else model::draft
+    // 入力欄の値は Compose 側で同期的に持つ。StateFlow 経由で戻すと 1 フレーム遅れ、IME の変換が崩れる
+    var field by remember(id,editing) {mutableStateOf(TextFieldValue(text,TextRange(text.length)))}
+    // 送信後のクリアや編集開始など、モデル側で変わったときだけ取り込む（入力が遅れて届いた古い値では上書きしない）
+    LaunchedEffect(text) {
+        val now=model.state.value.let {if(editing) it.editDraft else it.drafts[id].orEmpty()}
+        if(text==now && text!=field.text) field=TextFieldValue(text,TextRange(text.length))
+    }
+    val change:(String)->Unit={value->field=TextFieldValue(value,TextRange(value.length));push(value)}
     Column(Modifier.fillMaxWidth().background(MobilePanel).padding(horizontal=10.dp).padding(top=4.dp,bottom=8.dp)) {
         if(s.reply!=null||editing) Surface(color=MobileRaised,shape=RoundedCornerShape(topStart=18.dp,topEnd=18.dp)) {
             Row(Modifier.fillMaxWidth().padding(start=12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -271,19 +282,19 @@ private fun richMessage(text:String):AnnotatedString=buildAnnotatedString {
             Row(Modifier.fillMaxWidth().heightIn(min=54.dp).padding(3.dp),verticalAlignment=Alignment.Bottom) {
                 if(!editing) MobileIconButton(Glyph.Plus,tr("ファイルを添付","Attach file","附加文件"),{onPickAttachment(id)},enabled=!s.sending,tint=MobileMuted)
                 key(editing) {
-                    BasicTextField(text,change,textStyle=MaterialTheme.typography.bodyMedium.copy(color=Color(0xfff1f1f4),fontSize=15.sp,lineHeight=21.sp),cursorBrush=SolidColor(MobileAccent),maxLines=5,keyboardOptions=KeyboardOptions(capitalization=KeyboardCapitalization.Sentences,imeAction=ImeAction.Default),modifier=Modifier.weight(1f).padding(horizontal=6.dp,vertical=14.dp).focusRequester(focus).semantics {contentDescription=tr("メッセージ入力","Message input","消息输入")},decorationBox={inner->Box {if(text.isEmpty()) Text(if(editing) tr("メッセージを編集","Editing message","正在编辑消息") else "${if(s.channel.optInt("type") in listOf(1,3)) "@" else "#"}${s.channel.channelLabel()} へメッセージ",color=MobileMuted,fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis);inner()}})
+                    BasicTextField(field,{v->val changed=v.text!=field.text;field=v;if(changed) push(v.text)},textStyle=MaterialTheme.typography.bodyMedium.copy(color=Color(0xfff1f1f4),fontSize=15.sp,lineHeight=21.sp),cursorBrush=SolidColor(MobileAccent),maxLines=5,keyboardOptions=KeyboardOptions(capitalization=KeyboardCapitalization.Sentences,imeAction=ImeAction.Default),modifier=Modifier.weight(1f).padding(horizontal=6.dp,vertical=14.dp).focusRequester(focus).semantics {contentDescription=tr("メッセージ入力","Message input","消息输入")},decorationBox={inner->Box {if(field.text.isEmpty()) Text(if(editing) tr("メッセージを編集","Editing message","正在编辑消息") else "${if(s.channel.optInt("type") in listOf(1,3)) "@" else "#"}${s.channel.channelLabel()}".let {tr("$it へメッセージ","Message $it","发消息到 $it")},color=MobileMuted,fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis);inner()}})
                 }
-                if(text.isNotBlank()||attachment!=null||editing) {
-                    FilledIconButton(onClick=model::send,enabled=!s.sending&&(text.isNotBlank()||!editing&&attachment!=null),shape=CircleShape,modifier=Modifier.size(48.dp),colors=IconButtonDefaults.filledIconButtonColors(containerColor=MobileAccent)) {
+                if(field.text.isNotBlank()||attachment!=null||editing) {
+                    FilledIconButton(onClick=model::send,enabled=!s.sending&&(field.text.isNotBlank()||!editing&&attachment!=null),shape=CircleShape,modifier=Modifier.size(48.dp),colors=IconButtonDefaults.filledIconButtonColors(containerColor=MobileAccent)) {
                         if(s.sending) CircularProgressIndicator(Modifier.size(20.dp),strokeWidth=2.dp,color=Color.White)
                         else MobileIcon(if(editing) Glyph.Check else Glyph.Send,if(editing) tr("編集を保存","Save edit","保存编辑") else tr("メッセージを送信","Send message","发送消息"),modifier=Modifier.size(21.dp),tint=Color.White)
                     }
                 } else MobileIconButton(Glyph.Smile,tr("絵文字を選ぶ","Choose emoji","选择表情"),{emoji=!emoji},tint=MobileMuted)
             }
         }
-        s.typing?.let {Text(it,Modifier.padding(start=14.dp,top=4.dp),fontSize=10.sp,color=MobileMuted)}
+        s.typing?.let {Text(it,Modifier.padding(start=14.dp,top=4.dp).semantics {liveRegion=LiveRegionMode.Polite},fontSize=10.sp,color=MobileMuted)}
         if(emoji) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.SpaceEvenly) {
-            listOf("😀","😂","🥰","👍","❤️","🎉","🙏","👀").forEach {value->TextButton(onClick={change(text+value);emoji=false;focus.requestFocus()},modifier=Modifier.size(48.dp),contentPadding=PaddingValues(0.dp)) {Text(value,fontSize=24.sp)}}
+            listOf("😀","😂","🥰","👍","❤️","🎉","🙏","👀").forEach {value->TextButton(onClick={change(field.text+value);emoji=false;focus.requestFocus()},modifier=Modifier.size(48.dp),contentPadding=PaddingValues(0.dp)) {Text(value,fontSize=24.sp)}}
         }
     }
 }
@@ -297,7 +308,7 @@ private fun richMessage(text:String):AnnotatedString=buildAnnotatedString {
             }
             Text(displayContent(message).ifBlank {tr("添付メッセージ","Attachment message","附件消息")},Modifier.padding(vertical=16.dp,horizontal=8.dp),fontSize=13.sp,color=MobileMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
             SheetAction(Glyph.Reply,tr("返信","Reply","回复"),onReply)
-            SheetAction(Glyph.Copy,tr("テキストをコピー","Copy text","复制文字"),{clipboard.setPrimaryClip(android.content.ClipData.newPlainText(tr("メッセージ","Messages","消息"),message.optString("content")));onDismiss()})
+            SheetAction(Glyph.Copy,tr("テキストをコピー","Copy text","复制文字"),{clipboard.setPrimaryClip(android.content.ClipData.newPlainText(tr("メッセージ","Message","消息"),message.optString("content")));onDismiss()})
             if(message.optJSONObject("author")?.optString("id")==myId) {
                 SheetAction(Glyph.Edit,tr("編集","Edit","编辑"),onEdit)
                 SheetAction(Glyph.Trash,tr("削除","Delete","删除"),onDelete,danger=true)

@@ -92,4 +92,13 @@ val buildRustNative by tasks.registering(Exec::class) {
     inputs.dir(File(repoRoot, "src")).withPathSensitivity(PathSensitivity.RELATIVE)
     outputs.file(File(projectDir, "src/main/jniLibs/arm64-v8a/libriscord_core.so"))
 }
-tasks.named("preBuild") { dependsOn(buildRustNative) }
+// Rust のビルドを飛ばすときは、置いてあるはずのライブラリが無ければ止める（無いまま APK を作ると起動直後に落ちる）
+val checkPrebuiltNative by tasks.registering {
+    val prebuilt = providers.gradleProperty("riscord.usePrebuiltNative").isPresent
+    val library = File(projectDir, "src/main/jniLibs/arm64-v8a/libriscord_core.so")
+    onlyIf { prebuilt }
+    doLast {
+        if (!library.isFile) throw GradleException("riscord.usePrebuiltNative が指定されていますが ${library.path} がありません")
+    }
+}
+tasks.named("preBuild") { dependsOn(buildRustNative, checkPrebuiltNative) }

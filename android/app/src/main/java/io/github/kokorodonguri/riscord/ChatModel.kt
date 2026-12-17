@@ -83,6 +83,8 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
     private var messageArrivalVersion = 0L
     private var pendingChannel: String? = null
     private var foreground = false
+    /** 裏にいる間は常駐サービスを起動できない（Android 12+）。前面に戻ったときに再開する */
+    private var resumePersistentOnForeground = false
     private var gatewayPaused = false
     private var lastHomeRefresh = 0L
     private var homeRefreshVersion = 0L
@@ -105,6 +107,10 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
             ProcessLifecycleOwner.get().lifecycle.currentStateFlow.collect { lifecycle ->
                 foreground = lifecycle.isAtLeast(Lifecycle.State.STARTED)
                 if (foreground) cancelIncomingCallNotification()
+                if (foreground && resumePersistentOnForeground) {
+                    resumePersistentOnForeground=false
+                    if (state.value.me!=null && settings.getBoolean("persistent", false) && !state.value.persistent) setPersistent(true, remember = false)
+                }
                 updateGateway()
             }
         }
@@ -135,6 +141,9 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
         return NativeBridge.request(handle, input)
     }
     fun dismissError() { state.update { it.copy(error = null) } }
+    fun notificationPermissionDenied() {
+        state.update { it.copy(error = tr("通知が許可されていません。設定アプリの「通知」で Riscord を許可してください。","Notifications aren't allowed. Allow them for Riscord in Settings → Notifications.","未允许通知。请在系统设置的“通知”中允许 Riscord。")) }
+    }
 
     /** 保存済みトークンで接続する。通信エラーなら再試行し、認証切れのときだけ保存を消す */
     private suspend fun restore() {
@@ -142,7 +151,9 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
         val token = try { withContext(Dispatchers.IO) { tokenGate.store { store.load() } } } catch (e: Exception) {
             if (e is CancellationException) throw e
             currentCoroutineContext().ensureActive()
-            tokenGate.ifCurrent(restoreGeneration) {
+            if (e is SavedLoginUnreadableException) tokenGate.ifCurrent(restoreGeneration) {
+                state.update { it.copy(error = tr("保存済みログインを読み込めなくなりました。ログインし直してください。","Your saved login can no longer be read. Please log in again.","已无法读取保存的登录信息。请重新登录。")) }
+            } else tokenGate.ifCurrent(restoreGeneration) {
                 state.update { it.copy(error = tr("保存済みログインを読み込めませんでした。アプリを再起動するか、ログインし直してください。","Couldn't load your saved login. Restart the app or log in again.","无法读取已保存的登录信息。请重启应用或重新登录。")) }
             }
             return
@@ -208,7 +219,9 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
             refreshHome()
             pendingChannel?.let { openFromNotification(it) }
             // 前回オンにしていた常駐をつなぎ直す
-            if (settings.getBoolean("persistent", false) && !state.value.persistent) setPersistent(true, remember = false)
+            if (settings.getBoolean("persistent", false) && !state.value.persistent) {
+                if (foreground) setPersistent(true, remember = false) else resumePersistentOnForeground = true
+            }
             updateGateway()
         } finally {
             // JNI の connect はコルーチンを取り消しても止まらず、Rust 側ではつながっていることがある。
@@ -291,9 +304,9 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
                         ?: JSONObject().put("id",d.optString("channel_id")).put("type",1).put("name",tr("DM通話","DM call","私信通话"))
                     state.update {it.copy(incomingCall=channel)}
                     if(!foreground) notifyIncomingCall(channel)
-                } else { state.update {it.copy(incomingCall=null)}; cancelIncomingCallNotification() }
+                } else clearIncomingCall(d.optString("channel_id"))
             }
-            "CALL_DELETE" -> { state.update {it.copy(incomingCall=null)}; cancelIncomingCallNotification() }
+            "CALL_DELETE" -> clearIncomingCall(d.optString("channel_id"))
             "VOICE" -> {
                 val status=d.optString("status")
                 state.update { it.copy(voiceStatus=status,voiceChannel=d.optString("channel_id").takeIf {id->id.isNotEmpty()},
@@ -638,7 +651,12 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
         app.startForegroundService(android.content.Intent(app,CallService::class.java))
         try {
             NativeBridge.request(handle,JSONObject().put("op","voice_join").put("channel",channel.getString("id")).put("guild",guild).put("ring",guild==null&&shouldRing))
-        } catch(e:Exception) {app.stopService(android.content.Intent(app,CallService::class.java));throw e}
+        } catch(e:Exception) {
+            // stopService だと startForeground 前に止まって落ちることがある。サービス自身に前面化のあとで止めさせる
+            runCatching {app.startService(android.content.Intent(app,CallService::class.java).setAction(CallService.ACTION_ABORT))}
+                .onFailure {app.stopService(android.content.Intent(app,CallService::class.java))}
+            throw e
+        }
     }
     fun dismissCall() = task {
         val channel=state.value.incomingCall
@@ -731,10 +749,12 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
         if(id.isEmpty() || id.length>24 || !id.all { it.isDigit() }) return
         pendingChannel=id
         if(state.value.me==null) return
+        // 一度だけ試す。失敗しても次のログイン（別アカウントかもしれない）で開き直さない
+        pendingChannel=null
         task {
             val channel=rest("/channels/$id") as JSONObject
             val guild=state.value.guilds.firstOrNull { it.optString("id")==channel.optString("guild_id") }
-            selectGuild(guild); openChannel(channel); pendingChannel=null
+            selectGuild(guild); openChannel(channel)
         }
     }
     /** remember=false はログアウトなど、利用者の設定は変えずに止めたいとき */
@@ -747,6 +767,11 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
             state.update { it.copy(persistent=enabled) }
             updateGateway()
         } catch(e:Exception) { state.update { it.copy(error=tr("通知の接続を開始できませんでした。アプリを開いた状態で再試行してください。","Couldn't start the notification connection. Try again with the app open.","无法启动通知连接。请在打开应用的状态下重试。")) } }
+    }
+    /** 鳴っている着信がそのチャンネルのものなら消す（別の通話の更新では消さない） */
+    private fun clearIncomingCall(channelId:String) {
+        if(state.value.incomingCall?.optString("id")!=channelId) return
+        state.update {it.copy(incomingCall=null)}; cancelIncomingCallNotification()
     }
     private fun canNotify(app:Application)=android.os.Build.VERSION.SDK_INT<33 || app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED
     private fun notifyMessage(message: JSONObject) {
@@ -821,6 +846,7 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
     fun logout() {
         clearTyping();typingTracker.reset()
         restoreJob?.cancel(); restoreJob=null; pauseJob?.cancel(); pauseJob=null; gatewayPaused=false
+        pendingChannel=null; resumePersistentOnForeground=false
         val app=getApplication<Application>()
         app.stopService(android.content.Intent(app,CallService::class.java)); setPersistent(false,remember=false); historyJob?.cancel(); channelsJob?.cancel(); profileJob?.cancel(); messageCache.clear()
         tokenGate.invalidateAndClear { store.clear() }
@@ -873,7 +899,8 @@ internal fun shouldNotify(message:JSONObject,s:ChatState):Boolean {
     val me=s.me?.optString("id") ?: return false
     val channelId=message.optString("channel_id")
     val guildId=message.nonNull("guild_id")
-    val dm=guildId==null && s.dms.any { it.optString("id")==channelId }
+    // guild_id のないメッセージは DM。新しい DM は CHANNEL_CREATE 後の一覧更新より先に届くので一覧では判定しない
+    val dm=guildId==null
     val guild=s.guildSettings[guildId ?: ""]
     val override=guild?.optJSONArray("channel_overrides")?.objects()?.firstOrNull { it.optString("channel_id")==channelId }
     if(override?.mutedNow()==true) return false

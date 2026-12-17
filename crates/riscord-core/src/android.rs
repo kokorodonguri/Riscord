@@ -100,6 +100,8 @@ pub extern "system" fn Java_io_github_kokorodonguri_riscord_NativeBridge_destroy
     guard("destroy", (), || {
         let client = lock_clients().remove(&id);
         if let Some(c) = client {
+            // stop は Gateway へ close を送って閉じるのを待つタスクを起こすので、ランタイムの中で呼ぶ
+            let _rt = runtime().enter();
             c.stop();
         }
     })

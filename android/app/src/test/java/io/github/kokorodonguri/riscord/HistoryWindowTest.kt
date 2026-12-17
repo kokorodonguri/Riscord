@@ -33,4 +33,26 @@ class HistoryWindowTest {
         assertEquals(listOf("1", "2", "3"), page.items)
         assertTrue(page.hasNewer)
     }
+
+    @Test fun latestReloadDropsCacheThatDoesNotOverlapAFullPage() {
+        val cache = (1..100).map(Int::toString)
+        val page = mergeHistoryWindow(cache, (111..160).map(Int::toString), false, false,
+            true, false, false, 500, 50) { it }
+        assertEquals((111..160).map(Int::toString), page.items)
+        assertTrue(page.hasOlder)
+    }
+
+    @Test fun latestReloadKeepsOlderCacheWhenThePageOverlapsIt() {
+        val cache = (1..100).map(Int::toString)
+        val page = mergeHistoryWindow(cache, (91..140).map(Int::toString), false, false,
+            true, false, false, 500, 50) { it }
+        assertEquals((1..140).map(Int::toString), page.items)
+    }
+
+    @Test fun latestReloadWithAPartialPageDropsDeletedOlderCache() {
+        val page = mergeHistoryWindow(listOf("1", "5", "6"), listOf("5", "6"), false, false,
+            true, false, false, 500, 50) { it }
+        assertEquals(listOf("5", "6"), page.items)
+        assertFalse(page.hasOlder)
+    }
 }

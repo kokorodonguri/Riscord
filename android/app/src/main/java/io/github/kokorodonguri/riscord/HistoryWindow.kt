@@ -14,7 +14,13 @@ internal fun <T> mergeHistoryWindow(
     val retained = when {
         older || newer -> current
         hasNewer -> emptyList()
-        else -> current.filter { min != null && max != null && (key(it) < min || key(it) > max) }
+        min == null || max == null -> emptyList()
+        else -> {
+            // 古い分を残すのは、取得したページと手元の分が重なっていてつながっていると分かるときだけ。
+            // 重なりがなければ間に取りこぼしがあり、ページが満杯でなければ手元の古い分はもう消えている
+            val contiguous = fetched.size == pageSize && current.any { key(it) in min..max }
+            current.filter { key(it) > max || (contiguous && key(it) < min) }
+        }
     }
     val merged = (fetched + retained).distinctBy(id).sortedBy(::key)
     return HistoryWindow(

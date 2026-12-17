@@ -10,6 +10,9 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/** 保存したログインを復号できなくなった（鍵が消えた・無効になった）。保存は消してある */
+class SavedLoginUnreadableException : Exception("saved login is unreadable")
+
 class TokenStore(context: Context) {
     private val preferences = context.getSharedPreferences("accounts", Context.MODE_PRIVATE)
     private fun key(): SecretKey {
@@ -21,10 +24,24 @@ class TokenStore(context: Context) {
         }.generateKey()
     }
     fun load(): String? = preferences.getString("token", null)?.let { encoded ->
-        val parts = encoded.split(":")
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)))
-        String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
+        try {
+            val parts = encoded.split(":")
+            require(parts.size == 2) { "malformed saved login" }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)))
+            String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
+        } catch (e: java.security.GeneralSecurityException) {
+            // 鍵が消えた・無効になったなど。何度読んでも直らないので、保存と鍵を消してログインし直してもらう
+            if (e !is javax.crypto.AEADBadTagException && e !is java.security.UnrecoverableKeyException
+                && e !is android.security.keystore.KeyPermanentlyInvalidatedException) throw e
+            discard(); throw SavedLoginUnreadableException()
+        } catch (e: IllegalArgumentException) {
+            discard(); throw SavedLoginUnreadableException()
+        }
+    }
+    private fun discard() {
+        clear()
+        runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("riscord.accounts") }
     }
     fun save(token: String) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

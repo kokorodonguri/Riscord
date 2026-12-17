@@ -84,6 +84,9 @@ pub async fn run(
             if let Some(s) = &mut session {
                 s.0.leave();
             }
+            if let Some(c) = client.upgrade() {
+                c.set_voice_leave(None);
+            }
             target = None;
             sid = None;
             server = None;
@@ -126,7 +129,8 @@ pub async fn run(
                 }
                 continue;
             }
-            _ = tick.tick(), if session.is_some() => {
+            // つながっている間だけ回す（session は使い回すので、抜けたあとも 20ms ごとに起きないように）
+            _ = tick.tick(), if target.as_ref().is_some_and(|t| t.connected) => {
                 if let Some(s) = &mut session {
                     s.0.tick();
                 }
@@ -149,6 +153,8 @@ pub async fn run(
                 };
                 let _ = c.send_gateway(payload(&next, Some(&next.channel), &ctl));
                 c.push(json!({"t":"VOICE","d":{"status":"接続中","channel_id":next.channel}}));
+                // ログアウトで Gateway を閉じるときに送る、VC から抜ける op 4
+                c.set_voice_leave(Some(payload(&next, None, &ctl)));
                 target = Some(next);
             }
             Command::Leave => {

@@ -22,6 +22,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -75,28 +81,31 @@ internal object NotificationLink {
         attachmentChannel=null;attachmentOwner=null
         if(uri!=null && channel!=null && owner!=null) model.stageAttachment(uri,channel,owner)
     }
-    var pendingVoice by remember {mutableStateOf<Pair<JSONObject,String?>?>(null)}
+    // マイク許可を待っている通話先。Activity が作り直されても残るよう文字列で持つ
+    var pendingVoiceChannel by rememberSaveable {mutableStateOf<String?>(null)}
+    var pendingVoiceGuild by rememberSaveable {mutableStateOf<String?>(null)}
     val micPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {allowed->
-        if(allowed) pendingVoice?.let {(channel,guild)->model.joinVoice(channel,guild)}
-        pendingVoice=null
+        val channel=pendingVoiceChannel?.let {runCatching {JSONObject(it)}.getOrNull()}
+        if(allowed && channel!=null) model.joinVoice(channel,pendingVoiceGuild)
+        pendingVoiceChannel=null;pendingVoiceGuild=null
     }
     val onVoice:(JSONObject,String?)->Unit={channel,guild->
         if(context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED) model.joinVoice(channel,guild)
-        else {pendingVoice=channel to guild;micPermission.launch(android.Manifest.permission.RECORD_AUDIO)}
+        else {pendingVoiceChannel=channel.toString();pendingVoiceGuild=guild;micPermission.launch(android.Manifest.permission.RECORD_AUDIO)}
     }
-    val notificationPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {allowed->if(allowed) model.setPersistent(true)}
+    val notificationPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {allowed->if(allowed) model.setPersistent(true) else model.notificationPermissionDenied()}
     val notifications:()->Unit={
         if(!s.persistent&&android.os.Build.VERSION.SDK_INT>=33&&context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED) notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         else model.setPersistent(!s.persistent)
     }
-    var account by remember {mutableStateOf(false)}
-    var profile by remember {mutableStateOf(false)}
-    var logout by remember {mutableStateOf(false)}
-    var callControls by remember {mutableStateOf(false)}
+    var account by rememberSaveable {mutableStateOf(false)}
+    var profile by rememberSaveable {mutableStateOf(false)}
+    var logout by rememberSaveable {mutableStateOf(false)}
+    var callControls by rememberSaveable {mutableStateOf(false)}
     BackHandler(s.channel!=null) {model.back()}
     Surface(Modifier.fillMaxSize(),color=MobileBackground) {
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars).imePadding()) {
-            s.error?.let {error->Surface(color=Color(0xff40212b)) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
+            s.error?.let {error->Surface(Modifier.semantics {liveRegion=LiveRegionMode.Polite},color=Color(0xff40212b)) {
                 Row(Modifier.fillMaxWidth().padding(start=14.dp),verticalAlignment=Alignment.CenterVertically) {
                     Text(error,Modifier.weight(1f).padding(vertical=10.dp),color=Color(0xffffc6cb),fontSize=12.sp)
                     MobileIconButton(Glyph.Close,tr("エラーを閉じる","Dismiss error","关闭错误提示"),model::dismissError)
@@ -145,7 +154,7 @@ internal object NotificationLink {
     }
     if(profile) ProfileEditor(s,model,{profile=false})
     if(logout) AlertDialog(onDismissRequest={logout=false},title={Text(tr("ログアウト","Log out","登出"))},text={Text(tr("保存したログイン情報をこの端末から削除します。","Removes your saved login from this device.","从此设备删除已保存的登录信息。"))},confirmButton={TextButton(onClick={logout=false;model.logout()}) {Text(tr("ログアウト","Log out","登出"),color=MaterialTheme.colorScheme.error)}},dismissButton={TextButton(onClick={logout=false}) {Text(tr("キャンセル","Cancel","取消"))}})
-    s.incomingCall?.let {channel->AlertDialog(onDismissRequest=model::dismissCall,title={Text(tr("着信","Incoming call","来电"))},text={Text(channel.channelLabel())},confirmButton={TextButton(onClick={onVoice(channel,null)}) {Text(tr("応答","Answer","接听"))}},dismissButton={TextButton(onClick=model::dismissCall) {Text(tr("拒否","Decline","拒绝"))}})}
+    s.incomingCall?.let {channel->AlertDialog(onDismissRequest=model::dismissCall,properties=DialogProperties(dismissOnClickOutside=false),title={Text(tr("着信","Incoming call","来电"))},text={Text(channel.channelLabel())},confirmButton={TextButton(onClick={onVoice(channel,null)}) {Text(tr("応答","Answer","接听"))}},dismissButton={TextButton(onClick=model::dismissCall) {Text(tr("拒否","Decline","拒绝"))}})}
     if(callControls&&s.voiceChannel!=null) ModalBottomSheet(onDismissRequest={callControls=false},containerColor=MobileRaised) {
         Column(Modifier.fillMaxWidth().padding(horizontal=20.dp).padding(bottom=24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
             Text(statusLabel(s.voiceStatus),fontSize=24.sp,fontWeight=FontWeight.Bold)
@@ -158,10 +167,12 @@ internal object NotificationLink {
 }
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun ProfileEditor(s:ChatState,model:ChatModel,onDismiss:()->Unit) {
-    var name by remember {mutableStateOf(s.me?.label().orEmpty())}
-    var bio by remember {mutableStateOf("")}
-    var status by remember {mutableStateOf(s.status)}
-    LaunchedEffect(s.profile) {s.profile?.let {bio=it.nonNull("bio").orEmpty()}}
+    var name by rememberSaveable {mutableStateOf(s.me?.label().orEmpty())}
+    var bio by rememberSaveable {mutableStateOf("")}
+    var bioLoaded by rememberSaveable {mutableStateOf(false)}
+    var status by rememberSaveable {mutableStateOf(s.status)}
+    // 読み込んだ自己紹介は一度だけ入れる（作り直し後に編集中の文を上書きしない）
+    LaunchedEffect(s.profile) {s.profile?.let {if(!bioLoaded) {bio=it.nonNull("bio").orEmpty();bioLoaded=true}}}
     val saving by rememberUpdatedState(s.profileSaving)
     val sheetState=rememberModalBottomSheetState(confirmValueChange={it!=SheetValue.Hidden || !saving})
     ModalBottomSheet(onDismissRequest={if(!s.profileSaving) onDismiss()},sheetState=sheetState,containerColor=MobileRaised,modifier=Modifier.imePadding()) {
@@ -184,17 +195,19 @@ internal object NotificationLink {
     }
 }
 @Composable private fun LoginScreen(s:ChatState, model:ChatModel) {
-    var email by remember { mutableStateOf("") }; var password by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }; var token by remember { mutableStateOf("") }
-    var tokenMode by remember { mutableStateOf(false) }
+    // パスワードとトークンは保存状態（Bundle）に入れない
+    var email by rememberSaveable { mutableStateOf("") }; var password by remember { mutableStateOf("") }
+    var code by rememberSaveable { mutableStateOf("") }; var token by remember { mutableStateOf("") }
+    var tokenMode by rememberSaveable { mutableStateOf(false) }
+    val secret=KeyboardOptions(keyboardType=KeyboardType.Password,autoCorrectEnabled=false)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
         Text(tr("おかえりなさい","Welcome back","欢迎回来"),style=MaterialTheme.typography.headlineMedium)
         Text(tr("Riscord は非公式のDiscordクライアントです。","Riscord is an unofficial Discord client.","Riscord 是非官方的 Discord 客户端。"),style=MaterialTheme.typography.bodySmall)
         if(s.ticket!=null) {
-            OutlinedTextField(code,{code=it},label={Text(tr("認証コード・バックアップコード","Authentication or backup code","验证码或备用码"))},modifier=Modifier.fillMaxWidth(),singleLine=true)
+            OutlinedTextField(code,{code=it},label={Text(tr("認証コード・バックアップコード","Authentication or backup code","验证码或备用码"))},keyboardOptions=KeyboardOptions(autoCorrectEnabled=false),modifier=Modifier.fillMaxWidth(),singleLine=true)
         } else {
-            OutlinedTextField(email,{email=it},label={Text(tr("メールアドレス","Email","邮箱"))},modifier=Modifier.fillMaxWidth(),singleLine=true)
-            OutlinedTextField(password,{password=it},label={Text(tr("パスワード","Password","密码"))},visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth(),singleLine=true)
+            OutlinedTextField(email,{email=it},label={Text(tr("メールアドレス","Email","邮箱"))},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Email,autoCorrectEnabled=false),modifier=Modifier.fillMaxWidth(),singleLine=true)
+            OutlinedTextField(password,{password=it},label={Text(tr("パスワード","Password","密码"))},visualTransformation=PasswordVisualTransformation(),keyboardOptions=secret,modifier=Modifier.fillMaxWidth(),singleLine=true)
         }
         Button(onClick={model.login(email,password,code);password=""}, enabled=!s.loginBusy && (s.ticket!=null && code.isNotBlank() || email.isNotBlank() && password.isNotBlank()),modifier=Modifier.fillMaxWidth()) { Text(if(s.loginBusy) tr("接続中…","Connecting…","正在连接…") else tr("ログイン","Log in","登录")) }
         HorizontalDivider()
@@ -211,7 +224,7 @@ internal object NotificationLink {
         TextButton(onClick={tokenMode=!tokenMode}) {Text(tr("詳細なログイン方法","Advanced login","高级登录"))}
         if(tokenMode) {
             Text(tr("既に持っている自分のアカウントのトークンでログインできます。トークンは他人と共有しないでください。","You can log in with your own account's token. Never share your token with anyone.","可以使用你自己账号的令牌登录。请勿与他人分享令牌。"),style=MaterialTheme.typography.bodySmall)
-            OutlinedTextField(token,{token=it},label={Text(tr("アカウントトークン","Account token","账号令牌"))},visualTransformation=PasswordVisualTransformation(),singleLine=true,modifier=Modifier.fillMaxWidth())
+            OutlinedTextField(token,{token=it},label={Text(tr("アカウントトークン","Account token","账号令牌"))},visualTransformation=PasswordVisualTransformation(),keyboardOptions=secret,singleLine=true,modifier=Modifier.fillMaxWidth())
             Button(onClick={model.tokenLogin(token);token=""},enabled=token.isNotBlank()&&!s.loginBusy) {Text(tr("接続","Connect","连接"))}
         }
     }

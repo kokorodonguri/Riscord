@@ -5,7 +5,7 @@ Android 10以上、arm64向け。Composeで画面を描画し、RustコアをJNI
 
 ## ビルド
 
-Linux x86_64、JDK 17または21、Android SDK 35、Build Tools 35、CMake・Ninja、NDK 27.2.12479018、Rust stableを用意します。
+Linux x86_64、JDK 17または21、Android SDK 35、Build Tools 35、CMake・Ninja、NDK 27.2.12479018、Rust（CIと同じ1.100.0）を用意します。
 
 ```sh
 export ANDROID_HOME="$HOME/Android/Sdk"
@@ -19,7 +19,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 GradleのpreBuildがRustライブラリをビルドしてAPKへ同梱します。
 Android NDKのLinuxホスト用ツールはx86_64版なので、ARM Linux上ではx86_64ビルドマシンを使ってください。
 既にライブラリを`app/src/main/jniLibs/arm64-v8a/libriscord_core.so`へ配置した場合のみ、
-`-Priscord.usePrebuiltNative`でRustビルドを省略できます。
+`-Priscord.usePrebuiltNative`でRustビルドを省略できます（ライブラリが無いとビルドは失敗します）。
 
 ## テスト
 
@@ -55,8 +55,13 @@ JNIのセッション終了・日本語・絵文字の受け渡し、音声デ�
 QRコードは別端末から読み取ります。CAPTCHAが要求された場合はQRログインを利用してください。
 常駐モードは設定メニューから明示的に有効化します。OSによる強制終了後の通知は保証しません。
 
-テーマ・Luaプラグイン、複数アカウント、署名付きリリースとアプリ内更新は未実装です。
-CIが作るAPKは開発用のdebug署名です（`debuggable=true`）。adbで触れる人は保存したトークンを含むアプリのデータを取り出せるので、普段使いの端末・アカウントでは使わないでください。ビルドごとに署名の鍵が変わるため、入れ直す前に古いAPKのアンインストールが必要です。
+テーマ・Luaプラグイン、複数アカウント、アプリ内更新は未実装です。
+
+## CIが作るAPK
+
+- `riscord-android-arm64-release`：mainへのpushと`v*`タグのときだけ作る、署名済みのrelease APKです（`debuggable=false`）。普段使いにはこちらを入れてください。
+- `riscord-android-arm64-debug`：すべてのpush・PRで作る開発用のAPKです（`debuggable=true`）。adbで触れる人は保存したトークンを含むアプリのデータを取り出せるので、普段使いの端末・アカウントでは使わないでください。ビルドごとに署名の鍵が変わるため、入れ直す前に古いAPKのアンインストールが必要です。
+- release と debug は署名が違うので、切り替えるときも古いAPKのアンインストールが必要です。
 
 ## スマートフォンのUI検証
 

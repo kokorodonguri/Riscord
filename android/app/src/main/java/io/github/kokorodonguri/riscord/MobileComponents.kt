@@ -20,11 +20,11 @@ import org.json.JSONObject
 import java.time.*
 import java.time.format.DateTimeFormatter
 
-internal val MobileBackground=Color(0xff0c0d10)
-internal val MobilePanel=Color(0xff111216)
-internal val MobileRaised=Color(0xff1d1e24)
-internal val MobileMuted=Color(0xff999ca8)
-internal val MobileAccent=Color(0xff7581ff)
+internal val MobileBackground=Color(0xff1e1f22)
+internal val MobilePanel=Color(0xff313338)
+internal val MobileRaised=Color(0xff383a40)
+internal val MobileMuted=Color(0xffb5bac1)
+internal val MobileAccent=Color(0xff5865f2)
 
 internal enum class Glyph(val path:String) {
     Back("M15 5L8 12L15 19M8 12H21"),

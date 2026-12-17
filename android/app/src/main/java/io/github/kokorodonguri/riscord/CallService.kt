@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.os.IBinder
 
 class CallService : Service() {
+    companion object { const val ACTION_ABORT="abort" }
     private lateinit var audio:AudioManager
     private var oldMode=AudioManager.MODE_NORMAL
     private lateinit var focus:AudioFocusRequest
@@ -35,6 +36,8 @@ class CallService : Service() {
     }
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
         if(intent?.action=="end") {(application as RiscordApplication).chatModel.leaveVoice();stopSelf()}
+        // 参加に失敗した。onCreate で startForeground は済んでいるので、ここで止めても落ちない
+        if(intent?.action==ACTION_ABORT) stopSelf()
         return START_NOT_STICKY
     }
     override fun onDestroy() {

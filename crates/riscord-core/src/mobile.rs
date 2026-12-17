@@ -79,6 +79,19 @@ pub struct Client {
     /// 画面側が付けた、いまの connect の番号（disconnect で古い接続だけを止めるため）
     attempt: std::sync::atomic::AtomicI64,
     cancelled_through: std::sync::atomic::AtomicI64,
+    /// stop（ログアウト・セッション破棄）のあと。もう connect・resume させない
+    closed: std::sync::atomic::AtomicBool,
+    /// pause のあとに RESUME で再開するための Gateway セッション（id, seq, 再開先）
+    resume_state: Mutex<Option<ResumeState>>,
+    /// 通話中なら、VC から抜けるための op 4（ログアウト時に送ってから切る）
+    #[cfg(target_os = "android")]
+    voice_leave: Mutex<Option<Value>>,
+}
+#[derive(Clone, Default)]
+struct ResumeState {
+    id: Option<String>,
+    seq: Option<i64>,
+    url: Option<String>,
 }
 impl Client {
     pub fn new() -> Arc<Self> {
@@ -107,13 +120,21 @@ impl Client {
             connect_gen: std::sync::atomic::AtomicU64::new(0),
             attempt: std::sync::atomic::AtomicI64::new(0),
             cancelled_through: std::sync::atomic::AtomicI64::new(-1),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            resume_state: Mutex::new(None),
+            #[cfg(target_os = "android")]
+            voice_leave: Mutex::new(None),
         })
     }
     pub fn push(&self, event: Value) {
         {
             let mut q = self.events.lock().unwrap();
             if q.len() >= 1024 {
-                q.clear();
+                // あふれたらチャット系だけ捨てて取り直してもらう。通話・認証・接続などの知らせは捨てない
+                q.retain(is_control_event);
+                if q.len() >= 1024 {
+                    q.clear();
+                }
                 q.push_back(json!({"t":"RESYNC","d":{}}));
             }
             q.push_back(event);
@@ -144,6 +165,7 @@ impl Client {
     }
     pub fn stop(&self) {
         let _guard = self.lifecycle.lock().unwrap();
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(c) = self.login_cancel.lock().unwrap().take() {
             c.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -154,13 +176,17 @@ impl Client {
         self.connect_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_os = "android")]
-        {
+        let leave = {
             self.voice_tx.lock().unwrap().take();
             if let Some(t) = self.voice_task.lock().unwrap().take() {
                 t.abort();
             }
-        }
-        self.pause_inner();
+            self.voice_leave.lock().unwrap().take()
+        };
+        #[cfg(not(target_os = "android"))]
+        let leave: Option<Value> = None;
+        self.close_gateway(leave);
+        self.resume_state.lock().unwrap().take();
         self.token.lock().unwrap().clear();
         self.notify.notify_one();
     }
@@ -168,6 +194,37 @@ impl Client {
     pub fn pause(&self) {
         let _guard = self.lifecycle.lock().unwrap();
         self.pause_inner();
+    }
+    /// Gateway を閉じる。通話中なら VC から抜ける op 4 を送り、close を送ってから閉じる
+    /// （しばらく待っても終わらなければ止める）。ランタイムの外から呼ばれたらすぐ止める
+    fn close_gateway(&self, leave: Option<Value>) {
+        let task = self.task.lock().unwrap().take();
+        let tx = self.gateway_tx.lock().unwrap().take();
+        let Some(task) = task else { return };
+        let (Some(tx), Ok(rt)) = (tx, tokio::runtime::Handle::try_current()) else {
+            task.abort();
+            return;
+        };
+        if let Some(op4) = leave {
+            let _ = tx.send(op4);
+        }
+        if tx.send(crate::gateway::close_command()).is_err() {
+            task.abort();
+            return;
+        }
+        rt.spawn(async move {
+            let abort = task.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        });
+    }
+    #[cfg(target_os = "android")]
+    pub(crate) fn set_voice_leave(&self, op4: Option<Value>) {
+        *self.voice_leave.lock().unwrap() = op4;
     }
     fn pause_inner(&self) {
         if let Some(task) = self.task.lock().unwrap().take() {
@@ -178,6 +235,10 @@ impl Client {
     /// pause した Gateway をつなぎ直す
     pub fn resume(self: &Arc<Self>) -> Result<Value> {
         let _guard = self.lifecycle.lock().unwrap();
+        anyhow::ensure!(
+            !self.closed.load(std::sync::atomic::Ordering::SeqCst),
+            "セッションは終了しました"
+        );
         anyhow::ensure!(!self.token.lock().unwrap().is_empty(), "接続されていません");
         // 致命的な切断で Gateway のタスクが終わっていても、つなぎ直せるようにする
         let needs_start = self
@@ -251,6 +312,7 @@ impl Client {
         use std::sync::atomic::Ordering::SeqCst;
         let gen = {
             let _guard = self.lifecycle.lock().unwrap();
+            anyhow::ensure!(!self.closed.load(SeqCst), "セッションは終了しました");
             anyhow::ensure!(
                 attempt >= self.attempt.load(SeqCst)
                     && attempt > self.cancelled_through.load(SeqCst),
@@ -272,7 +334,7 @@ impl Client {
         // 待っている間に stop・新しい connect が来た: 古いトークンで Gateway や通話を始めない
         let _guard = self.lifecycle.lock().unwrap();
         anyhow::ensure!(
-            self.connect_gen.load(SeqCst) == gen,
+            self.connect_gen.load(SeqCst) == gen && !self.closed.load(SeqCst),
             "接続は取り消されました"
         );
         #[cfg(target_os = "android")]
@@ -407,6 +469,12 @@ impl Client {
     }
     async fn gateway(self: Arc<Self>, mut commands: tokio::sync::mpsc::UnboundedReceiver<Value>) {
         let mut session = GatewaySession::default();
+        // pause の前のセッションがあれば RESUME で再開する（無効なら Discord が INVALID_SESSION を返し identify し直す）
+        if let Some(saved) = self.resume_state.lock().unwrap().clone() {
+            session.id = saved.id;
+            session.seq = saved.seq;
+            session.resume_url = saved.url;
+        }
         // つながらなかった回数（Hello が届いたら数え直す）と、identify が READY まで行かなかった回数は別に数える
         // （デスクトップの src/net.rs と同じ考え方）
         let mut conn_failures: u32 = 0;
@@ -431,6 +499,10 @@ impl Client {
                 identify_failures = 0;
             }
             let identify_failed = identifying && hello && !ready;
+            // ログアウトなどで閉じるよう頼まれた: つなぎ直さない
+            if session.closing {
+                return;
+            }
             let wait = match end {
                 ConnEnd::Stopped => return,
                 ConnEnd::Fatal(code) => {
@@ -444,6 +516,7 @@ impl Client {
                 // 再開できない: 一からログインし直す。最低 1〜5 秒、失敗が続けば最長 5 分まで延ばす
                 ConnEnd::Reidentify => {
                     session.reset_keeping_unsent();
+                    self.resume_state.lock().unwrap().take();
                     identify_failures = identify_failures.saturating_add(1);
                     reidentify_delay(identify_failures - 1)
                 }
@@ -513,6 +586,23 @@ impl Client {
             crate::gateway::run_session(ws, inflater, period, session, commands, true, |frame| {
                 let t = frame.t.as_str().unwrap_or_default();
                 let raw = frame.d.as_deref().map(|d| d.get());
+                // pause で止めても再開できるよう、セッションの位置を Client 側にも写しておく
+                {
+                    let mut saved = self.resume_state.lock().unwrap();
+                    if t == "READY" {
+                        let ready = raw.and_then(|d| serde_json::from_str::<ReadyResume>(d).ok());
+                        *saved = Some(ResumeState {
+                            id: ready.as_ref().and_then(|r| r.session_id.clone()),
+                            seq: None,
+                            url: ready
+                                .and_then(|r| r.resume_gateway_url)
+                                .filter(|u| crate::gateway::is_discord_gateway_url(u)),
+                        });
+                    }
+                    if let (Some(state), Some(seq)) = (saved.as_mut(), frame.s.as_i64()) {
+                        state.seq = Some(seq);
+                    }
+                }
                 if t == "READY" || t == "RESUMED" {
                     *ready_at = Some(std::time::Instant::now());
                     self.push(json!({"t":"CONNECTION","d":{"status":"接続済み"}}));
@@ -588,6 +678,23 @@ fn reidentify_delay(failures: u32) -> Duration {
     Duration::from_millis(floor.max(backoff))
 }
 
+/// READY のうち、RESUME に要る部分だけ
+#[derive(serde::Deserialize)]
+struct ReadyResume {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    resume_gateway_url: Option<String>,
+}
+/// イベントがあふれても捨てない知らせ（チャットの中身は RESYNC で取り直せるが、これらは取り直せない）
+fn is_control_event(event: &Value) -> bool {
+    let t = event["t"].as_str().unwrap_or_default();
+    matches!(
+        t,
+        "VOICE" | "AUTH_EXPIRED" | "CONNECTION" | "ERROR" | "READY" | "RESUMED"
+    ) || t.starts_with("LOGIN_")
+        || t.starts_with("CALL_")
+}
 /// READY のうち使う部分だけ（大きい READY 全体を Value にしない）
 #[cfg(target_os = "android")]
 #[derive(serde::Deserialize)]
@@ -789,6 +896,48 @@ mod tests {
         assert_eq!(events[0]["t"], "RESYNC");
         assert_eq!(events[1]["d"]["id"], 1024);
         assert_eq!(c.drain(), json!([]));
+    }
+    #[test]
+    fn event_overflow_keeps_control_events() {
+        let c = Client::new();
+        c.push(json!({"t":"VOICE","d":{"status":"未接続"}}));
+        c.push(json!({"t":"AUTH_EXPIRED","d":{}}));
+        for i in 0..1100 {
+            c.push(json!({"t":"MESSAGE_CREATE","d":{"id":i}}));
+        }
+        let events = c.drain();
+        let kinds: Vec<&str> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["t"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"VOICE"));
+        assert!(kinds.contains(&"AUTH_EXPIRED"));
+        assert!(kinds.contains(&"RESYNC"));
+        assert!(kinds.len() < 1024);
+    }
+    #[test]
+    fn ready_resume_keeps_only_discord_gateways() {
+        let r: super::ReadyResume = serde_json::from_str(
+            r#"{"session_id":"abc","resume_gateway_url":"wss://gateway-us-east1-b.discord.gg","user":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.session_id.as_deref(), Some("abc"));
+        assert!(crate::gateway::is_discord_gateway_url(
+            r.resume_gateway_url.as_deref().unwrap()
+        ));
+        assert!(!crate::gateway::is_discord_gateway_url(
+            "wss://evil.example"
+        ));
+    }
+    #[tokio::test]
+    async fn stopped_client_refuses_connect_and_resume() {
+        let client = Client::new();
+        client.stop();
+        assert!(client.connect("token".into(), None, 1).await.is_err());
+        assert!(client.resume().is_err());
+        assert!(client.token.lock().unwrap().is_empty());
     }
     #[tokio::test]
     async fn rejects_external_api_urls_before_sending_credentials() {

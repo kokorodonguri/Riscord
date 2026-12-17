@@ -55,7 +55,7 @@ internal fun channelSections(channels:List<JSONObject>,query:String):List<Channe
     Column(Modifier.fillMaxSize().background(MobileBackground)) {
         Row(Modifier.weight(1f)) {
             ServerRail(s,model::selectGuild)
-            Surface(shape=RoundedCornerShape(topStart=28.dp),color=MobilePanel,border=BorderStroke(1.dp,Color.White.copy(alpha=.06f)),modifier=Modifier.weight(1f).fillMaxHeight()) {
+            Surface(shape=RoundedCornerShape(topStart=16.dp),color=MobilePanel,modifier=Modifier.weight(1f).fillMaxHeight()) {
                 Column {
                     Row(Modifier.fillMaxWidth().padding(start=16.dp,end=16.dp,top=12.dp,bottom=8.dp),verticalAlignment=Alignment.CenterVertically) {
                         Text(s.guild?.label() ?: tr("メッセージ","Messages","消息"),Modifier.weight(1f),fontSize=23.sp,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
@@ -65,7 +65,7 @@ internal fun channelSections(channels:List<JSONObject>,query:String):List<Channe
                             Row(Modifier.heightIn(min=48.dp).padding(start=12.dp),verticalAlignment=Alignment.CenterVertically) {
                                 MobileIcon(Glyph.Search,tint=MobileMuted,modifier=Modifier.size(20.dp))
                                 BasicTextField(query,{query=it},singleLine=true,textStyle=MaterialTheme.typography.bodyMedium.copy(color=MaterialTheme.colorScheme.onSurface),cursorBrush=SolidColor(MobileAccent),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),keyboardActions=KeyboardActions(onSearch={focus.clearFocus()}),modifier=Modifier.weight(1f).padding(10.dp).semantics {contentDescription=if(s.guild==null) tr("DMを検索","Search DMs","搜索私信") else tr("チャンネルを検索","Search channels","搜索频道")},decorationBox={inner->
-                                    Box {if(query.isEmpty()) Text(if(s.guild==null) tr("メッセージを検索","Search messages","搜索消息") else tr("チャンネルを検索","Search channels","搜索频道"),color=MobileMuted,fontSize=13.sp,maxLines=1);inner()}
+                                    Box {if(query.isEmpty()) Text(if(s.guild==null) tr("DMを検索","Search DMs","搜索私信") else tr("チャンネルを検索","Search channels","搜索频道"),color=MobileMuted,fontSize=13.sp,maxLines=1);inner()}
                                 })
                                 if(query.isNotEmpty()) MobileIconButton(Glyph.Close,tr("検索をクリア","Clear search","清除搜索"),{query=""},modifier=Modifier.width(48.dp))
                             }
@@ -80,23 +80,12 @@ internal fun channelSections(channels:List<JSONObject>,query:String):List<Channe
                     if(s.guild!=null && s.channelLoadFailed && s.channels.isNotEmpty() && !s.loading) {
                         TextButton(onClick=model::retryChannels,modifier=Modifier.align(Alignment.End).padding(horizontal=12.dp)) {Text(tr("チャンネルを再読み込み","Reload channels","重新加载频道"))}
                     }
-                    val dms=s.dms.sortedByDescending {it.optString("last_message_id").padStart(20,'0')}.filter {it.channelLabel().contains(query,true)}
-                    val sections=channelSections(s.channels,query)
+                    // 一覧の並べ替えは DM・チャンネル・検索語が変わったときだけ（メッセージが届くたびにはしない）
+                    val dms=remember(s.dms,query) {s.dms.sortedByDescending {it.optString("last_message_id").padStart(20,'0')}.filter {it.channelLabel().contains(query,true)}}
+                    val sections=remember(s.channels,query) {channelSections(s.channels,query)}
                     LazyColumn(Modifier.fillMaxSize(),contentPadding=PaddingValues(start=8.dp,end=8.dp,bottom=12.dp),state=rememberSaveable(s.guild?.optString("id"),saver=LazyListState.Saver) {LazyListState()}) {
                         if(s.guild==null) {
-                            if(query.isEmpty()&&dms.size>2) item("recent") {
-                                LazyRow(contentPadding=PaddingValues(horizontal=4.dp,vertical=4.dp),horizontalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.padding(bottom=12.dp)) {
-                                    items(dms.take(6),key={it.optString("id")}) {dm->
-                                        Surface(onClick={model.openChannel(dm)},shape=RoundedCornerShape(18.dp),color=MobileRaised,modifier=Modifier.width(76.dp)) {
-                                            Column(Modifier.padding(vertical=12.dp,horizontal=6.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                                                MobileAvatar(if(dm.optInt("type")==3) dm else channelUser(dm),44.dp,dm.optInt("type")==3)
-                                                Text(dm.channelLabel(),fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            items(dms,key={"dm-${it.optString("id")}"}) {dm->DmRow(dm,s,{model.openChannel(dm)})}
+                            items(dms,key={"dm-${it.optString("id")}"}) {dm->val dmId=dm.optString("id");DmRow(dm,s.previews[dmId],dmId in s.unreadChannels,s.lastChannelId==dmId,{model.openChannel(dm)})}
                             if(dms.isEmpty()&&!s.loading&&!homeLoading) item {
                                 if(s.homeLoadFailed && s.dms.isEmpty()) Column(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=36.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)) {
                                     Text(tr("メッセージを読み込めませんでした","Couldn't load messages","无法加载消息"),fontWeight=FontWeight.SemiBold,fontSize=16.sp)
@@ -120,11 +109,12 @@ internal fun channelSections(channels:List<JSONObject>,query:String):List<Channe
                                     items(section.channels,key={"channel-${it.optString("id")}"}) {channel->
                                         val isVoice=channel.optInt("type") in listOf(2,13)
                                         val selected=s.lastChannelId==channel.optString("id")
-                                        Surface(onClick={if(isVoice) voice=channel else model.openChannel(channel)},color=if(selected) MobileRaised else Color.Transparent,shape=RoundedCornerShape(10.dp),modifier=Modifier.fillMaxWidth().padding(vertical=1.dp)) {
+                                        val unread=channel.optString("id") in s.unreadChannels
+                                        Surface(onClick={if(isVoice) voice=channel else model.openChannel(channel)},color=if(selected) MobileRaised else Color.Transparent,shape=RoundedCornerShape(10.dp),modifier=Modifier.fillMaxWidth().padding(vertical=1.dp).semantics {if(channel.optString("id") in s.unreadChannels) stateDescription=tr("未読","Unread","未读")}) {
                                             Row(Modifier.heightIn(min=48.dp).padding(horizontal=10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
                                                 MobileIcon(if(isVoice) Glyph.Speaker else Glyph.Hash,tint=if(selected) Color.White else MobileMuted)
-                                                Text(channel.channelLabel(),fontSize=16.sp,color=if(selected) Color.White else MobileMuted,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f))
-                                                if(channel.optString("id") in s.unreadChannels) Box(Modifier.size(7.dp).clip(CircleShape).background(Color.White))
+                                                Text(channel.channelLabel(),fontSize=16.sp,fontWeight=if(unread) FontWeight.SemiBold else FontWeight.Normal,color=if(selected||unread) Color.White else MobileMuted,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f))
+                                                if(unread) Box(Modifier.size(7.dp).clip(CircleShape).background(Color.White))
                                             }
                                         }
                                     }
@@ -188,20 +178,18 @@ internal fun channelSections(channels:List<JSONObject>,query:String):List<Channe
         Surface(onClick=onClick,shape=RoundedCornerShape(if(selected) 16.dp else 23.dp),color=if(selected) MobileAccent else MobileRaised,modifier=Modifier.size(48.dp).semantics {contentDescription=label;this.selected=selected}) {Box(contentAlignment=Alignment.Center) {content()}}
     }
 }
-@Composable private fun DmRow(dm:JSONObject,s:ChatState,onClick:()->Unit) {
-    val preview=s.previews[dm.optString("id")]
-    val unread=dm.optString("id") in s.unreadChannels
+@Composable private fun DmRow(dm:JSONObject,preview:JSONObject?,unread:Boolean,selected:Boolean,onClick:()->Unit) {
     val subtitle=preview?.let {displayContent(it).ifBlank {if(it.optJSONArray("attachments")?.length()?.let {n->n>0}==true) tr("添付ファイル","Attachment","附件") else tr("メッセージ","Message","消息")}} ?: if(dm.optInt("type")==3) tr("グループDM","Group DM","群组私信") else channelUser(dm).nonNull("username")?.let {"@$it"}.orEmpty()
-    Surface(onClick=onClick,shape=RoundedCornerShape(14.dp),color=if(s.lastChannelId==dm.optString("id")) MobileRaised else Color.Transparent,modifier=Modifier.fillMaxWidth()) {
+    Surface(onClick=onClick,shape=RoundedCornerShape(14.dp),color=if(selected) MobileRaised else Color.Transparent,modifier=Modifier.fillMaxWidth().semantics {if(unread) stateDescription=tr("未読","Unread","未读")}) {
         Row(Modifier.padding(horizontal=8.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-            MobileAvatar(if(dm.optInt("type")==3) dm else channelUser(dm),40.dp,dm.optInt("type")==3)
+            MobileAvatar(if(dm.optInt("type")==3) dm else channelUser(dm),48.dp,dm.optInt("type")==3)
             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                     Text(dm.channelLabel(),Modifier.weight(1f),fontSize=15.sp,fontWeight=if(unread) FontWeight.Bold else FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
                     Text(dmTime(dm),fontSize=10.sp,color=MobileMuted)
                     if(unread) Box(Modifier.size(6.dp).clip(CircleShape).background(Color.White))
                 }
-                Text(subtitle,fontSize=12.sp,color=MobileMuted,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Text(subtitle,fontSize=13.sp,color=if(unread) Color.White else MobileMuted,fontWeight=if(unread) FontWeight.Medium else FontWeight.Normal,maxLines=1,overflow=TextOverflow.Ellipsis)
             }
         }
     }

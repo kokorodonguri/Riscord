@@ -9,9 +9,11 @@ mod altcha;
 #[allow(dead_code)]
 #[path = "../../../src/service.rs"]
 mod service;
+/// service.rs が使うプロファイルの保存先。モバイルには無いので、存在しない絶対パスを返す
+/// （空のパスだと作業ディレクトリの service.json を黙って読み書きしてしまう）。読み込みは「ファイルなし」、保存は失敗になる
 mod profile {
     pub fn account_dir(_: Option<&str>) -> std::path::PathBuf {
-        std::path::PathBuf::new()
+        std::path::PathBuf::from("/nonexistent/riscord-mobile-has-no-profile")
     }
 }
 #[path = "../../../src/login.rs"]

@@ -6,6 +6,7 @@ mod commands;
 mod dialogs;
 mod emoji;
 mod forum;
+mod frame_stats;
 mod friends;
 mod guild_profile;
 mod kit;
@@ -285,6 +286,7 @@ pub struct Draft {
 pub struct Inputs {
     pub compose: Entity<TextareaState>,
     pub dm_filter: Entity<InputState>,
+    pub join_invite: Entity<InputState>,
     pub switcher: Entity<InputState>,
     pub email: Entity<InputState>,
     pub password: Entity<InputState>,
@@ -835,6 +837,16 @@ impl Root {
         });
         let inp = Inputs {
             compose,
+            join_invite: new_input(
+                window,
+                cx,
+                tr!(
+                    "招待リンクまたはコード",
+                    "Invite link or code",
+                    "邀请链接或代码"
+                ),
+                false,
+            ),
             dm_filter: new_input(
                 window,
                 cx,
@@ -1134,6 +1146,24 @@ impl Root {
                 a.profile_draft.as_mut().map(|d| &mut d.fields[2])
             }),
         ];
+        subs.push(bind(cx, window, &inp.join_invite, Some(512), |a| {
+            Some(&mut a.join_server.input)
+        }));
+        subs.push(cx.subscribe_in(
+            &inp.join_invite,
+            window,
+            |this: &mut Root, _, ev: &InputEvent, _, cx| {
+                match ev {
+                    InputEvent::PressEnter { .. } => this.app.submit_join_server(),
+                    InputEvent::Change if this.app.join_server.request.is_none() => {
+                        this.app.join_server.error = false;
+                        this.app.join_server.failed_code = None;
+                    }
+                    _ => return,
+                }
+                cx.notify();
+            },
+        ));
         // 入力欄: 文字を写すほか、Enter で送信する
         subs.push(cx.subscribe_in(
             &inp.channel_member_id,
@@ -1166,6 +1196,7 @@ impl Root {
                 InputEvent::PressEnter { shift: false, .. } => {
                     this.submit_input(window, cx);
                 }
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             },
         ));
@@ -2438,6 +2469,11 @@ pub fn background(bg: &crate::theme::BackgroundImage, dim: Color32) -> Div {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if frame_stats::enabled() {
+            // 配置・描き込みまで終わったあとに呼ばれる
+            let start = Instant::now();
+            window.defer(cx, move |_, _| frame_stats::record(start.elapsed()));
+        }
         self.before_render(window, cx);
         let content = if !self.app.in_home() {
             self.login_view(window, cx).into_any_element()

@@ -8,6 +8,85 @@ use super::*;
 pub const SUPPORT_INVITE: &str = "xyxtfAXXdZ";
 
 #[derive(Default)]
+pub struct JoinServer {
+    pub open: bool,
+    pub input: String,
+    pub request: Option<u64>,
+    pub error: bool,
+    pub failed_code: Option<String>,
+}
+
+/// Accept only codes or links belonging to the current service/instance.
+fn invite_code(service: &crate::service::Service, input: &str) -> Option<String> {
+    let input = input.trim();
+    let code = if input.contains("://") {
+        let url = reqwest::Url::parse(input).ok()?;
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        let bases: Vec<String> = match service {
+            crate::service::Service::Discord => vec![
+                "https://discord.gg".into(),
+                "https://discord.com/invite".into(),
+                "https://discordapp.com/invite".into(),
+            ],
+            crate::service::Service::Fluxer(e) => vec![
+                e.invite.clone(),
+                format!("{}/invite", e.webapp.trim_end_matches('/')),
+            ],
+        };
+        bases
+            .into_iter()
+            .filter_map(|s| reqwest::Url::parse(&s).ok())
+            .find_map(|base| {
+                if base.scheme() != "https" || base.origin() != url.origin() {
+                    return None;
+                }
+                let prefix = format!("{}/", base.path().trim_end_matches('/'));
+                url.path().strip_prefix(&prefix).map(str::to_owned)
+            })?
+    } else {
+        input.to_owned()
+    };
+    (!code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(code)
+}
+
+impl App {
+    pub fn submit_join_server(&mut self) {
+        if self.join_server.request.is_some() {
+            return;
+        }
+        let Some(code) = invite_code(&self.service, &self.join_server.input) else {
+            self.join_server.error = true;
+            self.join_server.failed_code = None;
+            return;
+        };
+        self.join_server.error = false;
+        self.join_server.failed_code = Some(code.clone());
+        self.join_server.request = Some(self.api(net::ApiCall::AcceptInvite(code)));
+    }
+
+    pub(super) fn join_server_result(&mut self, result: Result<serde_json::Value, String>) {
+        self.join_server.request = None;
+        if result.is_ok() {
+            self.join_server = JoinServer::default();
+            self.show_toast(tr!(
+                "サーバーに参加しました",
+                "Joined the server",
+                "已加入服务器"
+            ));
+        } else {
+            self.join_server.error = true;
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Support {
     /// このログインで、もう招待を調べ始めた
     checked: bool,
@@ -111,6 +190,48 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invite_links_are_bound_to_the_selected_service() {
+        let discord = crate::service::Service::Discord;
+        assert_eq!(
+            invite_code(&discord, " https://discord.gg/Ab-c_1?x=1 ").as_deref(),
+            Some("Ab-c_1")
+        );
+        assert_eq!(
+            invite_code(&discord, "https://discord.com/invite/abc").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(invite_code(&discord, "abc").as_deref(), Some("abc"));
+        for invalid in [
+            "",
+            "https://discord.gg.evil.test/abc",
+            "https://discord.gg/a/b",
+            "http://discord.gg/abc",
+            "https://fluxer.gg/abc",
+        ] {
+            assert!(invite_code(&discord, invalid).is_none(), "{invalid}");
+        }
+        let fluxer = crate::service::Service::Fluxer(crate::service::Endpoints {
+            instance: "example.test".into(),
+            api: "https://example.test/api".into(),
+            gateway: "wss://example.test".into(),
+            media: "https://example.test".into(),
+            static_cdn: String::new(),
+            webapp: "https://example.test/app".into(),
+            invite: "https://invite.example.test/join".into(),
+            sso: None,
+        });
+        assert_eq!(
+            invite_code(&fluxer, "https://invite.example.test/join/abc").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            invite_code(&fluxer, "https://example.test/app/invite/abc").as_deref(),
+            Some("abc")
+        );
+        assert!(invite_code(&fluxer, "https://discord.gg/abc").is_none());
+    }
 
     fn invite(gid: &str) -> serde_json::Value {
         serde_json::json!({ "code": SUPPORT_INVITE, "guild": { "id": gid, "name": "Riscord" } })

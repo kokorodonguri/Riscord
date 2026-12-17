@@ -56,7 +56,7 @@ fn row_frame(
         .h(z(height))
         .mx(z(8.0))
         .flex_none()
-        .rounded(z(8.0))
+        .rounded(z(ROW_RADIUS))
         .flex()
         .items_center()
         .cursor_pointer()
@@ -73,7 +73,7 @@ fn row_frame(
 fn unread_pill(height: f32) -> Div {
     div()
         .absolute()
-        .left(z(-8.0))
+        .left_0()
         .top(z(height / 2.0 - 4.0))
         .w(z(4.0))
         .h(z(8.0))
@@ -92,6 +92,26 @@ fn row_color(selected: bool, unread: bool) -> Color32 {
 }
 
 impl Root {
+    /// Actual sidebar width, including optional plugin layouts.
+    pub(super) fn sidebar_width(&self) -> f32 {
+        let a = &self.app;
+        let rail = if a.hide_rail && a.plugins.on("collapsible-ui") {
+            0.0
+        } else if a.plugins.on("display-servers-as-channels") {
+            220.0
+        } else {
+            st::RAIL_W
+        };
+        let channels = if a.hide_channels
+            && (a.plugins.on("hide-channels") || a.plugins.on("collapsible-ui"))
+        {
+            0.0
+        } else {
+            a.pane_widths().0
+        };
+        rail + channels
+    }
+
     /// 最上段: 戻る/進むと現在地。何もない所をつかむとウィンドウを動かせる
     pub fn titlebar(&mut self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let a = &self.app;
@@ -375,7 +395,7 @@ impl Root {
                 .pr(z(8.0))
                 .rounded(z(6.0))
                 .when(selected, |d| d.bg(SELECTED()))
-                .hover(|s| s.bg(HOVER()))
+                .hover(|s| s.bg(if selected { SELECTED() } else { HOVER() }))
                 .cursor_pointer()
                 .tooltip(tooltip)
                 .child(pill)
@@ -784,7 +804,30 @@ impl Root {
                 ),
             );
         }
-        col
+        col.child(
+            div()
+                .id("join_server")
+                .w(z(if wide { 220.0 } else { st::RAIL_W }))
+                .h(z(48.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .tooltip(tip(tr!("サーバーに参加", "Join a server", "加入服务器")))
+                .child(icon(IconName::Plus, 24.0, GREEN()))
+                .hover(|s| s.bg(HOVER()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.app.join_server.open = true;
+                    this.app.join_server.error = false;
+                    let input = this.app.join_server.input.clone();
+                    this.inp.join_invite.update(cx, |s, cx| {
+                        s.set_value(input, window, cx);
+                        s.focus(window, cx);
+                    });
+                    cx.notify();
+                })),
+        )
     }
 
     /// チャンネル欄（左上だけ丸い内容エリアの縁。右側はチャットとの境目として画面下まで）

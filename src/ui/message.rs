@@ -1038,17 +1038,15 @@ impl Root {
             }));
         let deleted_at = m.log.as_ref().and_then(|l| l.deleted_at.as_deref());
         if highlight {
-            row = row
-                .bg(Color32::from_rgba_unmultiplied(0x58, 0x65, 0xf2, 14))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(2.0))
-                        .bg(BLURPLE()),
-                );
+            row = row.bg(BLURPLE().gamma_multiply(14.0 / 255.0)).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(BLURPLE()),
+            );
         } else if deleted_at.is_some() {
             // MessageLogger: 削除されたメッセージは赤く残す
             let a = if hovered { 34 } else { 22 };

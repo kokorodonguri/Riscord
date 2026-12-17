@@ -475,12 +475,12 @@ impl Root {
                         .flex_none()
                         .h(z(32.0))
                         .px(z(10.0))
-                        .rounded(z(6.0))
+                        .rounded(z(ROW_RADIUS))
                         .flex()
                         .items_center()
                         .cursor_pointer()
                         .when(on, |d| d.bg(SELECTED()))
-                        .hover(|s| s.bg(HOVER()))
+                        .hover(|s| s.bg(if on { SELECTED() } else { HOVER() }))
                         .text_size(z(14.0))
                         .text_color(if on { WHITE() } else { TEXT() })
                         .child(SETTINGS_TABS[i].0.s())
@@ -716,7 +716,7 @@ impl Root {
                         .id(("nav", i))
                         .h(z(36.0))
                         .px(z(10.0))
-                        .rounded(z(8.0))
+                        .rounded(z(ROW_RADIUS))
                         .flex()
                         .items_center()
                         .gap(z(12.0))
@@ -724,11 +724,9 @@ impl Root {
                         .when(selected, |d| d.bg(SELECTED()))
                         .hover(|s| s.bg(if selected { SELECTED() } else { HOVER() }))
                         .child(icon(ic, 20.0, if selected { WHITE() } else { TEXT() }))
-                        .child(text(
-                            name.s(),
-                            16.0,
-                            if selected { WHITE() } else { TEXT() },
-                        ))
+                        .child(
+                            line(name.s(), 16.0, if selected { WHITE() } else { TEXT() }).flex_1(),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.jump(i);
                             cx.notify();

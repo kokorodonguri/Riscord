@@ -143,7 +143,7 @@ pub struct Settings {
     pub out_gain: f32,
     pub self_mute: bool,
     pub self_deaf: bool,
-    /// サーバーレールの並び（ドラッグで並べ替えたもの）。ここにないサーバーは後ろに元の順で並ぶ。
+    /// サーバーレールの並び（ドラッグで並べ替えたもの）。ここにないサーバー（新しく入ったもの）は前に元の順で並ぶ。
     /// Riscord の中だけの並びで、Discord の設定には書かない
     pub guild_order: Vec<String>,
     pub guild_folders: Vec<GuildFolder>,
@@ -161,7 +161,7 @@ pub struct Settings {
     /// サポートサーバーへの参加の案内で「もう表示しない」を選んだ（アプリ全体で一つ）。
     /// 前の版の support_asked は読まない（未参加ならまた案内する）
     pub support_prompt_dismissed: bool,
-    /// 利用統計の送信
+    /// 許可した場合のみ匿名の利用端末数を送信する
     pub usage_stats: bool,
 }
 

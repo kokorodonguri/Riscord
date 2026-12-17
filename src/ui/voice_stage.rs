@@ -174,10 +174,10 @@ impl Root {
     /// チャット欄の幅（左のサーバー・チャンネル一覧、右のメンバー一覧などを除いたもの）
     pub(super) fn stage_width(&self) -> f32 {
         let a = &self.app;
-        let (pane_w, mem_w) = a.pane_widths();
+        let (_, mem_w) = a.pane_widths();
         let mut w = a.screen_w;
         if a.screen_w >= 700.0 {
-            w -= crate::app::RAIL_W + pane_w;
+            w -= self.sidebar_width();
         }
         if a.members_inline() {
             w -= mem_w;

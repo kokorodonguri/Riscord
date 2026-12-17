@@ -720,6 +720,8 @@ pub struct App {
     pub confirm_leave: Option<String>,
     /// サポートサーバーへの参加（src/app/support.rs）
     pub support: Support,
+    /// 招待リンクからサーバーに参加する画面と通信状態
+    pub join_server: support::JoinServer,
 
     pub settings: Settings,
     pub stickers: HashMap<String, StickerState>,
@@ -849,6 +851,8 @@ pub struct App {
     pub my_timeout: HashMap<String, Option<String>>,
     /// このバックエンドで READY を一度受け取った。二度目以降は一から identify し直したということ
     pub gateway_ready_seen: bool,
+    /// サーバー一覧を REST で一度取った（これ以降に届いた知らないサーバーの GUILD_CREATE は新しく入ったもの）
+    pub guilds_fetched: bool,
     /// 前回書いたあと、控えに入る中身が変わったかもしれない
     pub cache_dirty: bool,
     /// 設定のうち、すぐには書かないもの（最後に開いたチャンネル）が変わった。控えと一緒に書く
@@ -1195,6 +1199,7 @@ impl App {
 
     fn connect(&mut self, token: String) {
         self.gateway_ready_seen = false;
+        self.guilds_fetched = false;
         // ログインのたびにサポートサーバーへの参加を調べ直す
         self.support.reset_check();
         self.voice.set_ctx(self.waker.clone());
@@ -2093,6 +2098,7 @@ impl App {
                 }
                 Event::Guilds(g) => {
                     self.guilds = g;
+                    self.guilds_fetched = true;
                     self.apply_guild_order();
                     self.support_check();
                 }
@@ -3029,6 +3035,10 @@ impl App {
             self.support_result(id, result);
             return;
         }
+        if self.join_server.request == Some(id) {
+            self.join_server_result(result);
+            return;
+        }
         if self.is_moderation_request(id) {
             self.moderation_result(id, result);
             return;
@@ -3886,6 +3896,7 @@ impl App {
                 }
             }
             "GUILD_CREATE" => {
+                self.on_guild_joined(&d);
                 if let Some(gid) = d["id"].as_str().map(String::from) {
                     if d["threads"].is_array() {
                         self.load_guild_threads(&gid, &d["threads"]);
@@ -4134,17 +4145,7 @@ impl App {
             + usize::from(first_index < target_index);
         remaining.splice(index..index, moved);
         self.guilds = remaining;
-        let shown: std::collections::HashSet<&str> =
-            self.guilds.iter().map(|g| g.id.as_str()).collect();
-        let mut order: Vec<String> = self.guilds.iter().map(|g| g.id.clone()).collect();
-        order.extend(
-            self.settings
-                .guild_order
-                .iter()
-                .filter(|id| !shown.contains(id.as_str()))
-                .cloned(),
-        );
-        self.settings.guild_order = order;
+        self.remember_guild_order();
         true
     }
 
@@ -4159,10 +4160,60 @@ impl App {
             .collect();
         let mut keyed: Vec<(usize, Guild)> = std::mem::take(&mut self.guilds)
             .into_iter()
-            .map(|g| (pos.get(g.id.as_str()).copied().unwrap_or(usize::MAX), g))
+            // 並びにまだないサーバー（閉じている間に入ったもの）は上に出す
+            .map(|g| (pos.get(g.id.as_str()).map_or(0, |i| i + 1), g))
             .collect();
         keyed.sort_by_key(|(k, _)| *k);
         self.guilds = keyed.into_iter().map(|(_, g)| g).collect();
+    }
+
+    /// 新しく入ったサーバー（一覧にない GUILD_CREATE）を一番上に足して、その並びを覚える。
+    /// 権限やチャンネルの絞り込みに要るので、一覧も取り直す
+    fn on_guild_joined(&mut self, d: &serde_json::Value) {
+        let Some(gid) = d["id"].as_str() else { return };
+        if !self.guilds_fetched
+            || d["unavailable"] == true
+            || self.guilds.iter().any(|g| g.id == gid)
+        {
+            return;
+        }
+        let field = |k: &str| {
+            d[k].as_str()
+                .or_else(|| d["properties"][k].as_str())
+                .map(str::to_owned)
+        };
+        let me = self.me.as_ref().map(|u| u.id.as_str());
+        self.guilds.insert(
+            0,
+            Guild {
+                id: gid.to_owned(),
+                name: field("name").unwrap_or_default(),
+                icon: field("icon"),
+                permissions: None,
+                owner: me.is_some() && field("owner_id").as_deref() == me,
+            },
+        );
+        self.remember_guild_order();
+        self.save_settings();
+        self.dms_fetched = false;
+        self.dms_deleted_while_loading.clear();
+        self.dms_added_while_loading.clear();
+        self.send(Cmd::ReloadLists);
+    }
+
+    /// 今の並びを settings に写す。一覧にないサーバーの分も残す（一時的に見えないだけかもしれないので）
+    fn remember_guild_order(&mut self) {
+        let shown: std::collections::HashSet<&str> =
+            self.guilds.iter().map(|g| g.id.as_str()).collect();
+        let mut order: Vec<String> = self.guilds.iter().map(|g| g.id.clone()).collect();
+        order.extend(
+            self.settings
+                .guild_order
+                .iter()
+                .filter(|id| !shown.contains(id.as_str()))
+                .cloned(),
+        );
+        self.settings.guild_order = order;
     }
 
     /// サーバー from を to の位置へ動かす（下へ動かしたら to の後ろ、上へなら前）。
@@ -4179,18 +4230,7 @@ impl App {
         }
         let g = self.guilds.remove(fi);
         self.guilds.insert(ti, g);
-        // 抜けたサーバーの分も含めて覚えておく（一時的に一覧にないだけかもしれないので）
-        let shown: std::collections::HashSet<&str> =
-            self.guilds.iter().map(|g| g.id.as_str()).collect();
-        let mut order: Vec<String> = self.guilds.iter().map(|g| g.id.clone()).collect();
-        order.extend(
-            self.settings
-                .guild_order
-                .iter()
-                .filter(|id| !shown.contains(id.as_str()))
-                .cloned(),
-        );
-        self.settings.guild_order = order;
+        self.remember_guild_order();
         true
     }
 

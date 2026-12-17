@@ -259,8 +259,13 @@ impl Root {
         }
         right = right.child(body);
         // 狭い画面ではチャット幅を縮めず、ヘッダーの下に一覧を重ねる。
+        let right_width = if compact {
+            self.app.screen_w
+        } else {
+            (self.app.screen_w - self.sidebar_width()).max(0.0)
+        };
         if side && narrow_members {
-            let w = self.app.screen_w.min(360.0);
+            let w = right_width.min(360.0);
             right = right.child(
                 self.side_panel(window, cx)
                     .absolute()
@@ -277,7 +282,7 @@ impl Root {
                     .right_0()
                     .top(z(48.0))
                     .bottom_0()
-                    .w(z(self.app.overlay_member_width()))
+                    .w(z(self.app.overlay_member_width().min(right_width)))
                     .bg(opaque(BG()))
                     .border_l_1()
                     .border_color(DIVIDER()),
@@ -290,7 +295,7 @@ impl Root {
         }
         row = row.child(right);
         if compact && !self.app.compact_sidebar_closed {
-            let w = self.app.screen_w.min(st::RAIL_W + self.app.pane_widths().0);
+            let w = self.app.screen_w.min(self.sidebar_width());
             row = row.child(
                 div()
                     .absolute()
@@ -374,6 +379,7 @@ impl Root {
         v.extend(self.voice_activity_dialog(cx));
         v.extend(self.leave_dialog(cx));
         v.extend(self.support_dialog(cx));
+        v.extend(self.join_server_dialog(cx));
         if self.app.settings_open {
             v.push(self.settings_modal(window, cx).into_any_element());
         }
@@ -1770,14 +1776,14 @@ impl Root {
         &mut self,
         prefix: &str,
         cname: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         // :名前: を打ちかけなら、入力欄の上に絵文字の候補を出す。「/名前」ならコマンドの候補
-        let suggest = self.emoji_suggest(_window, cx);
+        let suggest = self.emoji_suggest(window, cx);
         let cmd_suggest = self.command_suggest(cx);
         if self.app.cmd_draft.is_none() {
-            self.ensure_cmd_inputs(_window, cx);
+            self.ensure_cmd_inputs(window, cx);
         }
         let a = &self.app;
         let mut col = div()
@@ -1950,7 +1956,7 @@ impl Root {
         }
         // コマンドを選んだら、入力欄の代わりに引数の欄
         if a.cmd_draft.is_some() {
-            return col.child(self.command_form(_window, cx));
+            return col.child(self.command_form(window, cx));
         }
         if let Some((cid, sub)) = a
             .sel_channel
@@ -2075,10 +2081,16 @@ impl Root {
                     ),
             );
         }
+        let focused = self
+            .inp
+            .compose
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let mut boxed = div()
             .bg(INPUT())
             .border_1()
-            .border_color(DIVIDER())
+            .border_color(if focused { BLURPLE() } else { DIVIDER() })
             .pl(z(12.0))
             .pr(z(16.0))
             .py(z(10.0))
@@ -2220,7 +2232,7 @@ impl Root {
             self.compose_hint = hint.clone();
             self.inp
                 .compose
-                .update(cx, |s, cx| s.set_placeholder(hint, _window, cx));
+                .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         }
         let this = self.this.clone();
         let input =

@@ -17,6 +17,94 @@ pub struct Hit {
 }
 
 impl Root {
+    pub fn join_server_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = &self.app.join_server;
+        if !state.open {
+            return None;
+        }
+        let busy = state.request.is_some();
+        let error = state.error;
+        let failed_code = state.failed_code.clone();
+        let width = (self.app.screen_w - 32.0).clamp(0.0, 440.0);
+        let mut content = card(SIDEBAR(), BORDER(), 8.0)
+            .part(Part::DialogBox)
+            .w(z(width))
+            .p(z(20.0))
+            .flex()
+            .flex_col()
+            .gap(z(12.0))
+            .child(medium(
+                tr!("サーバーに参加", "Join a server", "加入服务器"),
+                20.0,
+                WHITE(),
+            ))
+            .child(text(
+                tr!(
+                    "招待リンクまたは招待コードを入力してください。",
+                    "Enter an invite link or invite code.",
+                    "请输入邀请链接或邀请码。"
+                ),
+                14.0,
+                TEXT(),
+            ))
+            .child(Input::new(&self.inp.join_invite).disabled(busy).h(z(40.0)));
+        if error {
+            content = content.child(text(
+                if failed_code.is_some() {
+                    tr!("参加できませんでした。招待の有効期限や接続を確認してください。認証が必要な場合はブラウザーで開けます。", "Couldn't join. Check the invite and connection. If verification is required, open it in your browser.", "无法加入。请检查邀请和网络连接。如果需要验证，可以在浏览器中打开。")
+                } else {
+                    tr!("この接続先の有効な招待リンクまたはコードを入力してください。", "Enter a valid invite link or code for this service.", "请输入适用于当前服务的有效邀请链接或代码。")
+                }, 14.0, RED()));
+        }
+        if let Some(code) = failed_code.filter(|_| error) {
+            content = content.child(
+                text_button(
+                    "join_browser",
+                    tr!("ブラウザーで開く", "Open in browser", "在浏览器中打开"),
+                )
+                .on_click(cx.listener(move |this, _, _, _| {
+                    crate::app::open_url(&this.app.service.invite_url(&code));
+                })),
+            );
+        }
+        content = content.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(z(8.0))
+                .child(
+                    text_button("join_cancel", tr!("閉じる", "Close", "关闭")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.app.join_server.open = false;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    fill_button(
+                        "join_confirm",
+                        if busy {
+                            tr!("参加中…", "Joining…", "正在加入…")
+                        } else {
+                            tr!("参加する", "Join", "加入")
+                        },
+                        BLURPLE(),
+                        Color32::WHITE,
+                        !busy,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app.submit_join_server();
+                        cx.notify();
+                    })),
+                ),
+        );
+        let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.app.join_server.open = false;
+            cx.notify();
+        });
+        Some(modal("join_server_modal", content, close, 170).into_any_element())
+    }
+
     /// スイッチャーの候補（最大10件、よく合うものから）
     fn switcher_hits(&self) -> Vec<Hit> {
         let a = &self.app;

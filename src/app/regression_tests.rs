@@ -1538,7 +1538,7 @@ fn move_guild_reorders_and_records_order() {
     assert_eq!(guild_ids(&app), ["d", "b", "c", "a"]);
 }
 
-/// 届いた一覧を保存した並びに並べ直す。知らないサーバーは後ろに元の順で、今は一覧にないサーバーの位置も忘れない
+/// 届いた一覧を保存した並びに並べ直す。知らないサーバー（新しく入ったもの）は前に元の順で、今は一覧にないサーバーの位置も忘れない
 #[test]
 fn guild_order_is_applied_to_new_lists() {
     let mut app = App::default();
@@ -1551,12 +1551,50 @@ fn guild_order_is_applied_to_new_lists() {
     ))
     .unwrap();
     app.poll();
-    assert_eq!(guild_ids(&app), ["c", "a", "new1", "b", "new2"]);
+    assert_eq!(guild_ids(&app), ["new1", "b", "new2", "c", "a"]);
     app.move_guild("b", "c");
     assert_eq!(
         app.settings.guild_order,
-        ["b", "c", "a", "new1", "new2", "gone"]
+        ["new1", "new2", "c", "b", "a", "gone"]
     );
+}
+
+/// 起動中に入ったサーバー（一覧にない GUILD_CREATE）は一番上に足し、並びを覚えて一覧を取り直す。
+/// 一覧を取る前に届いたもの（障害から戻ったサーバーなど）や、知っているサーバーは動かさない
+#[test]
+fn joined_guild_goes_to_the_top() {
+    let mut app = App::default();
+    let (tx, ev) = std::sync::mpsc::channel();
+    let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    let create = |id: &str| Event::Gateway {
+        t: "GUILD_CREATE".into(),
+        d: serde_json::json!({ "id": id, "properties": { "name": "New", "icon": "ic" } }),
+    };
+    tx.send(create("early")).unwrap();
+    app.poll();
+    assert!(app.guilds.is_empty());
+    tx.send(Event::Guilds(["a", "b"].map(guild).to_vec()))
+        .unwrap();
+    app.poll();
+    while rx.try_recv().is_ok() {}
+    tx.send(create("b")).unwrap();
+    tx.send(create("n")).unwrap();
+    app.poll();
+    assert_eq!(guild_ids(&app), ["n", "a", "b"]);
+    assert_eq!(app.guilds[0].name, "New");
+    assert_eq!(app.guilds[0].icon.as_deref(), Some("ic"));
+    assert_eq!(app.settings.guild_order, ["n", "a", "b"]);
+    let mut reloaded = false;
+    while let Ok(c) = rx.try_recv() {
+        reloaded |= matches!(c, Cmd::ReloadLists);
+    }
+    assert!(reloaded, "一覧を取り直していない");
+    // 取り直した一覧でも一番上のまま
+    tx.send(Event::Guilds(["a", "b", "n"].map(guild).to_vec()))
+        .unwrap();
+    app.poll();
+    assert_eq!(guild_ids(&app), ["n", "a", "b"]);
 }
 
 #[test]

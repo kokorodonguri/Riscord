@@ -351,6 +351,41 @@ pub const BUILTIN: &[BuiltinTheme] = &[
         &[],
     ),
     (
+        "riscord",
+        trc!(
+            "Riscord（スレート）",
+            "Riscord (slate)",
+            "Riscord（石板色）"
+        ),
+        &[
+            ("bg", "#141820"),
+            ("rail", "#202631"),
+            ("sidebar", "#1b202a"),
+            ("chat", "#191e27"),
+            ("input", "#252c38"),
+            ("userbar", "#171c25"),
+            ("accent", "#809bf4"),
+            ("text", "#dce2ec"),
+            ("muted", "#a4afc0"),
+            ("faint", "#8390a3"),
+            ("strong", "#f3f6fb"),
+            ("hover", "#293240"),
+            ("selected", "#364357"),
+            ("msg_hover", "#202732"),
+            ("divider", "#303947"),
+            ("border", "#3b4657"),
+            ("link", "#80c9f5"),
+            ("call_bg", "#141820"),
+            ("embed_bg", "#202631"),
+            ("embed_bar", "#465671"),
+            ("widget", "#313b4a"),
+            ("widget_hover", "#414e60"),
+            ("reply_line", "#66758b"),
+            ("settings_bg", "#191e27"),
+            ("settings_nav", "#171c25"),
+        ],
+    ),
+    (
         "dark",
         trc!(
             "ダーク（Discord 風）",
@@ -437,6 +472,11 @@ pub const BUILTIN: &[BuiltinTheme] = &[
 /// 組み込みテーマの説明（設定画面のカード用）
 pub fn builtin_description(key: &str) -> &'static str {
     match key {
+        "riscord" => tr!(
+            "落ち着いたスレート色と青のアクセント。面と操作状態を見分けやすくした配色。",
+            "Calm slate surfaces and a blue accent, with distinct interaction states.",
+            "沉静的石板色界面与蓝色点缀，清晰区分操作状态。"
+        ),
         "black" => tr!(
             "真っ黒な地に白い文字。Vesktop の黒テーマに合わせた既定の配色。",
             "White text on pure black. The default colors, matching Vesktop's black theme.",

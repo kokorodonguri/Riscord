@@ -10,6 +10,9 @@ use crate::color::Color32;
 use crate::images::{self, Img};
 use crate::theme::*;
 
+/// Navigation rows share the same corner treatment across panels.
+pub const ROW_RADIUS: f32 = 8.0;
+
 thread_local! {
     static ZOOM: Cell<f32> = const { Cell::new(1.0) };
 }

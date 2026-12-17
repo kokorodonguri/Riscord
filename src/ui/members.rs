@@ -264,7 +264,7 @@ impl Root {
                     .id(("member", *mi))
                     .h(z(MEMBER_ROW_H))
                     .px(z(8.0))
-                    .rounded(z(8.0))
+                    .rounded(z(ROW_RADIUS))
                     .flex()
                     .items_center()
                     .gap(z(12.0))

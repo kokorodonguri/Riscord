@@ -1195,6 +1195,8 @@ impl App {
 
     fn connect(&mut self, token: String) {
         self.gateway_ready_seen = false;
+        // ログインのたびにサポートサーバーへの参加を調べ直す
+        self.support.reset_check();
         self.voice.set_ctx(self.waker.clone());
         self.apply_voice_settings();
         let (cmd, ev) = net::spawn(

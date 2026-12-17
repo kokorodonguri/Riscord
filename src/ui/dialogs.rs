@@ -427,9 +427,10 @@ impl Root {
         Some(modal("leave_modal", content, close, 170).into_any_element())
     }
 
-    /// サポートサーバーに参加するか（Discord で初めてログインしたとき一度だけ）
+    /// サポートサーバーに参加するか（Discord でログインしたとき、未参加で「もう表示しない」でなければ）
     pub fn support_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let name = self.app.support.prompt.clone()?;
+        let dont_show = self.app.support.dont_show_again;
         let w = (self.app.screen_w - 56.0).clamp(0.0, 440.0);
         let content = card(SIDEBAR(), BORDER(), 8.0)
             .part(Part::DialogBox)
@@ -457,6 +458,39 @@ impl Root {
                     TEXT(),
                 )
                 .mt(z(8.0)),
+            )
+            .child(
+                // 「参加しない」と一緒に選んだときだけ効く
+                div()
+                    .id("support_dont_show")
+                    .mt(z(16.0))
+                    .flex()
+                    .items_center()
+                    .gap(z(8.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app.support.dont_show_again = !this.app.support.dont_show_again;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(z(18.0))
+                            .rounded(z(4.0))
+                            .border_1()
+                            .border_color(BORDER())
+                            .when(dont_show, |d| d.bg(BLURPLE()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(dont_show, |d| {
+                                d.child(icon(gpui::assets::IconName::Check, 14.0, Color32::WHITE))
+                            }),
+                    )
+                    .child(text(
+                        tr!("もう表示しない", "Don't show again", "不再显示"),
+                        15.0,
+                        MUTED(),
+                    )),
             )
             .child(
                 div()
@@ -487,7 +521,7 @@ impl Root {
                         })),
                     ),
             );
-        // 外側を押して閉じたときは答えていないので、次に起動したときにまた聞く
+        // 外側を押して閉じたときは答えていないので、次にログインしたときにまた聞く
         let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
             this.app.support.prompt = None;
             cx.notify();

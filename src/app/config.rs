@@ -158,8 +158,9 @@ pub struct Settings {
     /// チャンネル一覧・メンバー一覧の横幅（境界をドラッグして変える。0 は既定の幅）
     pub channel_pane_width: f32,
     pub member_pane_width: f32,
-    /// サポートサーバーに参加するか、もう聞いた（答えた・もう入っていた）
-    pub support_asked: bool,
+    /// サポートサーバーへの参加の案内で「もう表示しない」を選んだ（アプリ全体で一つ）。
+    /// 前の版の support_asked は読まない（未参加ならまた案内する）
+    pub support_prompt_dismissed: bool,
     /// 利用統計の送信
     pub usage_stats: bool,
 }
@@ -209,7 +210,7 @@ impl Default for Settings {
             hide_muted_guilds: Default::default(),
             channel_pane_width: PANE_DEFAULT,
             member_pane_width: PANE_DEFAULT,
-            support_asked: false,
+            support_prompt_dismissed: false,
             usage_stats: true,
         }
     }

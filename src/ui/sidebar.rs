@@ -1985,6 +1985,7 @@ pub fn speaking_avatar(
 static WIDE_RAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// ボイスチャンネル内の参加者の行
+#[allow(clippy::too_many_arguments)]
 fn voice_member_row(
     cdn: crate::service::Cdn,
     u: Option<&User>,

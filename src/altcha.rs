@@ -21,7 +21,7 @@ const MAX_COUNTER: u32 = 50_000_000;
 const MAX_COST: u64 = 10_000_000;
 
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("16 進数として読めない値");
     }
     (0..s.len())

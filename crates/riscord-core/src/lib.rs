@@ -5,6 +5,8 @@
 pub mod i18n;
 #[path = "../../../src/altcha.rs"]
 mod altcha;
+// デスクトップだけで使う関数（Fluxer の接続先や機能の判定など）もある
+#[allow(dead_code)]
 #[path = "../../../src/service.rs"]
 mod service;
 mod profile {

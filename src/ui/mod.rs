@@ -1157,6 +1157,7 @@ impl Root {
                     InputEvent::PressEnter { .. } => this.app.submit_join_server(),
                     InputEvent::Change if this.app.join_server.request.is_none() => {
                         this.app.join_server.error = false;
+                        this.app.join_server.error_detail = None;
                         this.app.join_server.failed_code = None;
                     }
                     _ => return,

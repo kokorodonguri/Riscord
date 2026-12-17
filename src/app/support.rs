@@ -6,6 +6,8 @@ use super::*;
 
 /// サポートサーバーの招待コード（期限なし）
 pub const SUPPORT_INVITE: &str = "xyxtfAXXdZ";
+/// サポートサーバーの ID。招待コードを更新するときも参加済みかを判定する。
+pub const SUPPORT_GUILD_ID: &str = "1582015616720568412";
 
 #[derive(Default)]
 pub struct JoinServer {
@@ -14,6 +16,7 @@ pub struct JoinServer {
     pub request: Option<u64>,
     pub error: bool,
     pub failed_code: Option<String>,
+    pub error_detail: Option<String>,
 }
 
 /// Accept only codes or links belonging to the current service/instance.
@@ -66,22 +69,32 @@ impl App {
             self.join_server.failed_code = None;
             return;
         };
+        if !self.service.is_fluxer()
+            && code == SUPPORT_INVITE
+            && self.guilds.iter().any(|g| g.id == SUPPORT_GUILD_ID)
+        {
+            self.join_server = JoinServer::default();
+            self.pick_guild(Some(SUPPORT_GUILD_ID.into()));
+            return;
+        }
         self.join_server.error = false;
+        self.join_server.error_detail = None;
         self.join_server.failed_code = Some(code.clone());
         self.join_server.request = Some(self.api(net::ApiCall::AcceptInvite(code)));
     }
 
     pub(super) fn join_server_result(&mut self, result: Result<serde_json::Value, String>) {
         self.join_server.request = None;
-        if result.is_ok() {
+        if let Err(reason) = result {
+            self.join_server.error = true;
+            self.join_server.error_detail = Some(reason);
+        } else {
             self.join_server = JoinServer::default();
             self.show_toast(tr!(
                 "サーバーに参加しました",
                 "Joined the server",
                 "已加入服务器"
             ));
-        } else {
-            self.join_server.error = true;
         }
     }
 }
@@ -160,10 +173,22 @@ impl App {
                 // CAPTCHA を求められたときなど。ブラウザで招待を開いて、そこで参加してもらう
                 eprintln!("サポートサーバーに参加できませんでした: {e}");
                 open_url(&self.service.invite_url(SUPPORT_INVITE));
-                self.show_toast(tr!(
-                    "ここでは参加できませんでした。開いたブラウザから参加してください",
-                    "Couldn't join here. Please join from the browser that opened",
-                    "无法在此加入。请在打开的浏览器中加入"
+                self.info_dialog = Some((
+                    tr!(
+                        "サーバーに参加できませんでした",
+                        "Couldn't join the server",
+                        "无法加入服务器"
+                    )
+                    .into(),
+                    format!(
+                        "{}\n\n{}",
+                        e,
+                        tr!(
+                            "招待リンクをブラウザーで開きました。",
+                            "The invite was opened in your browser.",
+                            "邀请链接已在浏览器中打开。"
+                        )
+                    ),
                 ));
             }
         }
@@ -172,6 +197,11 @@ impl App {
     /// 「参加する」（確認から・設定から）。参加できなくても、次のログインで未参加ならまた聞く
     pub fn support_join(&mut self) {
         self.support.prompt = None;
+        if self.guilds.iter().any(|g| g.id == SUPPORT_GUILD_ID) {
+            self.settings_open = false;
+            self.pick_guild(Some(SUPPORT_GUILD_ID.into()));
+            return;
+        }
         if self.support.join.is_none() {
             self.support.join = Some(self.api(net::ApiCall::AcceptInvite(SUPPORT_INVITE.into())));
         }
@@ -288,6 +318,22 @@ mod tests {
         app.support_result(1, Ok(invite("42")));
         assert!(app.support.prompt.is_none());
         assert!(!app.settings.support_prompt_dismissed);
+    }
+
+    #[test]
+    fn opening_support_when_already_joined_does_not_accept_invite_again() {
+        let mut app = App::default();
+        app.guilds.push(
+            serde_json::from_value(serde_json::json!({
+                "id": SUPPORT_GUILD_ID, "name": "Riscord support server"
+            }))
+            .unwrap(),
+        );
+        app.settings_open = true;
+        app.support_join();
+        assert_eq!(app.sel_guild.as_deref(), Some(SUPPORT_GUILD_ID));
+        assert!(!app.settings_open);
+        assert!(app.support.join.is_none());
     }
 
     #[test]

@@ -935,12 +935,24 @@ impl Root {
                 )
                 .into(),
             ),
-            button("support_join", tr!("参加する", "Join", "加入"), false).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.app.support_join();
-                    cx.notify();
+            button(
+                "support_join",
+                if self
+                    .app
+                    .guilds
+                    .iter()
+                    .any(|g| g.id == crate::app::SUPPORT_GUILD_ID)
+                {
+                    tr!("開く", "Open", "打开")
+                } else {
+                    tr!("参加する", "Join", "加入")
                 },
-            )),
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app.support_join();
+                cx.notify();
+            })),
         ))
     }
 

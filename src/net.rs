@@ -773,6 +773,48 @@ impl std::fmt::Debug for HttpError {
 }
 impl std::error::Error for HttpError {}
 
+/// 招待のエラーは CAPTCHA の秘密値を含み得るため、状態と公開エラーコードだけを表示する。
+fn invite_error_text(e: &anyhow::Error) -> String {
+    let Some(h) = e.downcast_ref::<HttpError>() else {
+        return tr!(
+            "通信または認証に失敗しました。接続状態とログインを確認してください。",
+            "Connection or authentication failed. Check your connection and login.",
+            "连接或身份验证失败。请检查网络连接和登录状态。"
+        )
+        .into();
+    };
+    let body = h.json();
+    if body.get("captcha_key").is_some() || body.get("captcha_sitekey").is_some() {
+        return tr!("Discord が CAPTCHA 認証を求めています。公式の Discord アプリまたはブラウザーで招待を開いて認証してください。", "Discord requires CAPTCHA verification. Open the invite in the official Discord app or browser to complete it.", "Discord 要求 CAPTCHA 验证。请在官方 Discord 应用或浏览器中打开邀请并完成验证。").into();
+    }
+    let code = body["code"].as_u64();
+    match (h.status, code) {
+        (_, Some(10006)) => tr!("招待が無効か期限切れです。", "The invite is invalid or expired.", "邀请无效或已过期。").into(),
+        (403, _) => tr!("サービスが参加を拒否しました。アカウントの認証状態やサーバーの参加制限を確認してください。", "The service rejected the join. Check account verification and server restrictions.", "服务拒绝加入。请检查账户验证状态和服务器限制。").into(),
+        _ => match code {
+            Some(code) => tr!("参加できませんでした（HTTP {}、エラーコード {}）。", "Couldn't join (HTTP {}, error code {}).", "无法加入（HTTP {}，错误代码 {}）。", h.status, code),
+            None => tr!("参加できませんでした（HTTP {}）。", "Couldn't join (HTTP {}).", "无法加入（HTTP {}）。", h.status),
+        },
+    }
+}
+
+#[cfg(test)]
+mod invite_error_tests {
+    use super::*;
+
+    #[test]
+    fn captcha_is_identified_without_exposing_challenge_tokens() {
+        let e = anyhow::Error::new(HttpError {
+            status: 400,
+            head: "POST /invites/test: 400".into(),
+            body: r#"{"captcha_key":["captcha-required"],"captcha_rqtoken":"secret-value"}"#.into(),
+        });
+        let text = invite_error_text(&e);
+        assert!(text.contains("CAPTCHA"));
+        assert!(!text.contains("secret-value"));
+    }
+}
+
 /// 送信・編集の失敗が「Discord に断られた（届いていない）」ものなら、その理由を利用者向けの言葉で返す。
 /// 通信が途中で切れたなど、届いたか分からないときは None
 pub fn compose_reject_reason(e: &anyhow::Error) -> Option<String> {
@@ -1226,7 +1268,13 @@ async fn run(
                 | Cmd::StopWatching
                 | Cmd::PlaySound { .. } => Ok(()),
                 Cmd::Api { id, call } => {
-                    let result = api.call(&call).await.map_err(|e| format!("{e:#}"));
+                    let result = api.call(&call).await.map_err(|e| {
+                        if matches!(call, rest::ApiCall::AcceptInvite(_)) {
+                            invite_error_text(&e)
+                        } else {
+                            format!("{e:#}")
+                        }
+                    });
                     tx.send(Event::Api { id, call, result });
                     Ok(())
                 }

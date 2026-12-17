@@ -6133,7 +6133,7 @@ pub use commands::*;
 pub use jump::*;
 pub use pins::*;
 pub use search::*;
-pub use support::Support;
+pub use support::{Support, SUPPORT_GUILD_ID};
 pub use threads::*;
 
 /// チャット右側の枠に出すもの（メンバー一覧・DM のプロフィールの代わり）

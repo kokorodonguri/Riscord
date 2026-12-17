@@ -24,6 +24,7 @@ impl Root {
         }
         let busy = state.request.is_some();
         let error = state.error;
+        let error_detail = state.error_detail.clone();
         let failed_code = state.failed_code.clone();
         let width = (self.app.screen_w - 32.0).clamp(0.0, 440.0);
         let mut content = card(SIDEBAR(), BORDER(), 8.0)
@@ -51,10 +52,21 @@ impl Root {
         if error {
             content = content.child(text(
                 if failed_code.is_some() {
-                    tr!("参加できませんでした。招待の有効期限や接続を確認してください。認証が必要な場合はブラウザーで開けます。", "Couldn't join. Check the invite and connection. If verification is required, open it in your browser.", "无法加入。请检查邀请和网络连接。如果需要验证，可以在浏览器中打开。")
+                    error_detail.as_deref().unwrap_or(tr!(
+                        "参加できませんでした。接続を確認してください。",
+                        "Couldn't join. Check your connection.",
+                        "无法加入。请检查网络连接。"
+                    ))
                 } else {
-                    tr!("この接続先の有効な招待リンクまたはコードを入力してください。", "Enter a valid invite link or code for this service.", "请输入适用于当前服务的有效邀请链接或代码。")
-                }, 14.0, RED()));
+                    tr!(
+                        "この接続先の有効な招待リンクまたはコードを入力してください。",
+                        "Enter a valid invite link or code for this service.",
+                        "请输入适用于当前服务的有效邀请链接或代码。"
+                    )
+                },
+                14.0,
+                RED(),
+            ));
         }
         if let Some(code) = failed_code.filter(|_| error) {
             content = content.child(

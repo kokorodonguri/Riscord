@@ -7921,6 +7921,7 @@ dependencies = [
  "cpal",
  "davey",
  "dirs 6.0.0",
+ "embed-resource",
  "emojis",
  "flate2",
  "futures-channel",
@@ -7951,6 +7952,7 @@ dependencies = [
  "toml 0.8.23",
  "velato",
  "vello_cpu",
+ "windows 0.62.2",
 ]
 
 [[package]]

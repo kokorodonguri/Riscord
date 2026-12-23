@@ -27,6 +27,62 @@ fn main() {
         .unwrap_or_default();
     println!("cargo:rustc-env=RISCORD_GIT_SHA={sha}");
     bundled_plugins();
+    windows_resource();
+}
+
+/// exe のプロパティに出る製品名・版とアイコンを埋め込む（Windows 向けのときだけ）。
+/// マニフェストは gpui-pre が埋め込むので、ここでは入れない
+fn windows_resource() {
+    let icon = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("assets/riscord.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let number = |name: &str| std::env::var(name).unwrap();
+    let numeric = format!(
+        "{},{},{},0",
+        number("CARGO_PKG_VERSION_MAJOR"),
+        number("CARGO_PKG_VERSION_MINOR"),
+        number("CARGO_PKG_VERSION_PATCH")
+    );
+    // アイコンの番号 1 は gpui がウィンドウのアイコンとして読む番号。
+    // 0x40004 は VOS_NT_WINDOWS32、0x1 は VFT_APP、040904b0 は英語（米国）の Unicode
+    let rc = format!(
+        r#"#pragma code_page(65001)
+1 ICON {icon:?}
+1 VERSIONINFO
+FILEVERSION {numeric}
+PRODUCTVERSION {numeric}
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "kokorodonguri"
+      VALUE "FileDescription", "Riscord"
+      VALUE "FileVersion", "{version}"
+      VALUE "InternalName", "riscord"
+      VALUE "OriginalFilename", "riscord.exe"
+      VALUE "ProductName", "Riscord"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+    );
+    let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("riscord.rc");
+    std::fs::write(&path, rc).unwrap();
+    embed_resource::compile(&path, embed_resource::NONE)
+        .manifest_required()
+        .unwrap();
 }
 
 /// plugins/<フォルダ>/plugin.toml と Lua を同梱プラグインの表（OUT_DIR/bundled_plugins.rs）にする

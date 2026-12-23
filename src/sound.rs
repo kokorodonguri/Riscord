@@ -224,19 +224,44 @@ pub fn speak(text: &str) {
         .arg("--")
         .arg(&text)
         .spawn();
+    // 読み終わるまで戻らないので別スレッドで話す
     #[cfg(windows)]
-    let r = {
-        std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak($env:RISCORD_SPEECH_TEXT)",
-            ])
-            .env("RISCORD_SPEECH_TEXT", &text)
-            .spawn()
-    };
+    let r = std::thread::Builder::new()
+        .name("speak".into())
+        .spawn(move || {
+            if let Err(e) = speak_sapi(&text) {
+                eprintln!("読み上げできませんでした: {e}");
+                play("message", 1.0);
+            }
+        });
     if r.is_err() {
         play("message", 1.0);
+    }
+}
+
+/// SAPI で読み上げ、終わるまで待つ（このスレッドの COM を初期化するので、専用のスレッドで呼ぶ）
+#[cfg(windows)]
+fn speak_sapi(text: &str) -> windows::core::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Media::Speech::{ISpVoice, SpVoice, SPF_IS_NOT_XML};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    struct Com;
+    impl Drop for Com {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
+    }
+
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        // voice より後に破棄されるよう、先に作る
+        let _com = Com;
+        let voice: ISpVoice = CoCreateInstance(&SpVoice, None, CLSCTX_ALL)?;
+        // メッセージの本文をタグとして解釈させない
+        voice.Speak(&HSTRING::from(text), SPF_IS_NOT_XML.0 as u32, None)
     }
 }
 

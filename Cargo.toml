@@ -72,6 +72,14 @@ gstreamer-video = "0.23"
 # 画面共有で共有する画面を選ぶ（xdg-desktop-portal の ScreenCast）。gpui と同じ版（async-io は gpui 側で有効になる）
 ashpd = { version = "0.13", default-features = false, features = ["screencast"] }
 
+[target.'cfg(windows)'.dependencies]
+# 読み上げ（src/sound.rs の SAPI）。gpui・cpal と同じ版
+windows = { version = "0.62", features = ["Win32_Media_Speech", "Win32_System_Com"] }
+
+[build-dependencies]
+# exe の製品情報とアイコン（build.rs）。gpui-pre がマニフェストの埋め込みに使うものと同じ版
+embed-resource = "3.0"
+
 [features]
 default = ["fluxer-voice"]
 fluxer-voice = ["dep:livekit"]

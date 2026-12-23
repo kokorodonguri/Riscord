@@ -54,15 +54,16 @@ pub(crate) async fn connect_and_hello(
     let (mut socket, _) = tokio::time::timeout(
         Duration::from_secs(30),
         // 小さいコマンドやハートビートを溜めずにすぐ送る（Nagle を切る）
-        tokio_tungstenite::connect_async_with_config(url, None, true),
+        paced(tokio_tungstenite::connect_async_with_config(
+            url, None, true,
+        )),
     )
     .await
     .context("Gateway connection timed out")??;
     let mut inflater = crate::inflate::Inflater::new();
     let period = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let frame = socket
-                .next()
+            let frame = paced(socket.next())
                 .await
                 .context("Gateway disconnected before Hello")??;
             if let Message::Close(close) = frame {
@@ -138,6 +139,29 @@ pub(crate) fn wall_now() -> std::time::SystemTime {
 #[cfg(test)]
 thread_local! {
     pub(crate) static SLEPT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// テストの仮想時間は、ソケットに届く途中のデータを待たずに進む。相手の返事を待つ間だけこれを一緒に
+/// 動かし、少しずつ進めて実際に届く間を空ける。テスト以外では何もしない（終わらない）
+pub(crate) async fn pace() {
+    if !cfg!(test) {
+        std::future::pending::<()>().await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    #[cfg(test)]
+    std::thread::sleep(Duration::from_micros(200));
+}
+
+/// 相手の返事を待つ（pace を参照）
+pub(crate) async fn paced<T>(reply: impl std::future::Future<Output = T>) -> T {
+    tokio::pin!(reply);
+    loop {
+        tokio::select! {
+            biased;
+            r = &mut reply => return r,
+            _ = pace() => {}
+        }
+    }
 }
 
 /// これより大きいフレームは、ワーカーを手放してから展開・解析する
@@ -259,6 +283,7 @@ pub(crate) async fn run_session(
                 abandon(&mut socket).await;
                 bail!("Gateway heartbeat timed out after wake");
             }
+            _ = pace(), if cfg!(test) && !(ready && acknowledged) => {}
             _ = wake_check.tick() => {
                 let now = (wall_now(), tokio::time::Instant::now());
                 let wall = now.0.duration_since(last_check.0).unwrap_or_default();

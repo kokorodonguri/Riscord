@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::guard::{self, Guard, Paused};
+use crate::gateway::paced;
 
 /// 同時に送る数（普通のリクエスト・添付の送信）
 const CONCURRENT: usize = 8;
@@ -662,7 +663,7 @@ impl Account {
                     .request(c.method.clone(), format!("{}{}", c.base, c.path))
                     .header(reqwest::header::AUTHORIZATION, c.token),
             );
-            let r = match req.send().await {
+            let r = match paced(req.send()).await {
                 Ok(r) => r,
                 Err(e) => {
                     hooks.log(&c.method, c.path, "failed (network)");
@@ -673,7 +674,7 @@ impl Account {
             self.learn(&route, &mut permit, r.headers());
             if status.is_success() {
                 hooks.log(&c.method, c.path, status.as_str());
-                return match r.bytes().await {
+                return match paced(r.bytes()).await {
                     Ok(b) => Ok(Arc::from(&b[..])),
                     // 書き込みは済んでいる。本文が読めなくても失敗にしない（送り直すと二重になる）
                     Err(_) if c.method != Method::GET => Ok(Arc::from(&[][..])),
@@ -681,7 +682,7 @@ impl Account {
                 };
             }
             let headers = r.headers().clone();
-            let text = r.text().await.unwrap_or_default();
+            let text = paced(r.text()).await.unwrap_or_default();
             let body = serde_json::from_str::<Value>(&text).ok();
             let code = body.as_ref().and_then(|v| v["code"].as_u64());
             let wait = (status == 429)
@@ -791,12 +792,11 @@ impl Account {
         };
         let dead = c.method == Method::GET && c.path == ME || {
             self.stats.rest("GET /users/@me");
-            let r = c
+            let probe = c
                 .http
                 .get(format!("{}{ME}", c.base))
-                .header(reqwest::header::AUTHORIZATION, c.token)
-                .send()
-                .await;
+                .header(reqwest::header::AUTHORIZATION, c.token);
+            let r = paced(probe.send()).await;
             let status = r.map(|r| r.status().as_u16()).unwrap_or(0);
             hooks.log(&Method::GET, ME, &format!("{status} (confirm 401)"));
             if status == 401 {

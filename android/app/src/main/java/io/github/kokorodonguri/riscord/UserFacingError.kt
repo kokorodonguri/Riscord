@@ -7,6 +7,8 @@ internal fun userFacingError(error: Throwable): String {
         message.startsWith("Discord HTTP 403:") -> tr("この操作を行う権限がありません。","You don't have permission to do that.","你没有执行此操作的权限。")
         message.startsWith("Discord HTTP 404:") -> tr("対象が見つかりません。画面を更新して再試行してください。","Not found. Refresh the screen and try again.","未找到对象。请刷新页面后重试。")
         message.startsWith("Discord HTTP 400:") -> tr("入力内容を確認して再試行してください。","Check your input and try again.","请检查输入内容后重试。")
+        // 送信を止めている理由は、コアが表示言語で作っている
+        message.startsWith("停止中: ") -> message.removePrefix("停止中: ").take(300)
         // コアからは日本語の決まった文言で届くので、ここで表示用に直す
         message.startsWith("混雑しています。") ->
             when(currentLang) {

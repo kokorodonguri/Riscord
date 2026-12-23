@@ -39,6 +39,8 @@ struct Target {
     ring: bool,
     /// ボイスサーバーにつながった
     connected: bool,
+    /// 頼まれた時刻（スリープ中も進む時計）
+    at: std::time::SystemTime,
 }
 fn payload(target: &Target, channel: Option<&str>, ctl: &VoiceCtl) -> Value {
     // スピーカーミュート中はマイクも切れている（デスクトップと同じ）
@@ -150,6 +152,7 @@ pub async fn run(
                     channel,
                     ring,
                     connected: false,
+                    at: crate::gateway::wall_now(),
                 };
                 let _ = c.send_gateway(payload(&next, Some(&next.channel), &ctl));
                 c.push(json!({"t":"VOICE","d":{"status":"接続中","channel_id":next.channel}}));
@@ -172,7 +175,11 @@ pub async fn run(
             Command::Ready(session_id) => {
                 gateway_session = session_id;
                 let Some(t) = &target else { continue };
-                if t.connected {
+                // つながるまでに時間がかかった参加も、忘れたころに勝手に入らないよう取りやめる
+                let stale = crate::gateway::wall_now()
+                    .duration_since(t.at)
+                    .is_ok_and(|age| age > crate::gateway::UNSENT_TTL);
+                if t.connected || stale {
                     // 前のゲートウェイのセッションごと VC の接続は切れている。入り直しの op 4 は送らない
                     // （その間にほかの端末で入っていたら奪ってしまう）
                     drop_call!();

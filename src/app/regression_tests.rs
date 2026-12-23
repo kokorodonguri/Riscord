@@ -362,6 +362,7 @@ fn initial_message_load_keeps_arrivals_and_own_send_response() {
     sent.id = "100002".into();
     sent.content = "sent".into();
     tx.send(Event::ComposeResult {
+        id: sent_id(&app),
         channel_id: "c".into(),
         result: Ok(Some(sent)),
     })
@@ -397,6 +398,7 @@ fn compose_failure_retains_text_reply_and_attachment_until_restored() {
     app.submit_compose("c".into(), "duplicate".into());
     assert!(rx.try_recv().is_err());
     tx.send(Event::ComposeResult {
+        id: sent_id(&app),
         channel_id: "c".into(),
         result: Err(()),
     })
@@ -427,6 +429,7 @@ fn compose_success_merges_gateway_and_response_in_order() {
     later.id = "100003".into();
     tx.send(Event::MessageCreate(later)).unwrap();
     tx.send(Event::ComposeResult {
+        id: sent_id(&app),
         channel_id: "c".into(),
         result: Ok(Some(sent.clone())),
     })
@@ -453,6 +456,7 @@ fn failed_edit_restores_original_target_and_success_keeps_newer_gateway_update()
     app.editing = Some(original.clone());
     app.submit_compose("c".into(), "changed".into());
     tx.send(Event::ComposeResult {
+        id: sent_id(&app),
         channel_id: "c".into(),
         result: Err(()),
     })
@@ -475,6 +479,7 @@ fn failed_edit_restores_original_target_and_success_keeps_newer_gateway_update()
     })
     .unwrap();
     tx.send(Event::ComposeResult {
+        id: sent_id(&app),
         channel_id: "c".into(),
         result: Ok(Some(response)),
     })
@@ -663,6 +668,7 @@ fn sent_message_does_not_skip_detached_history() {
     app.compose_submissions.insert(
         "c".into(),
         ComposeSubmission {
+            id: 1,
             content: "sent".into(),
             reply: None,
             editing: None,
@@ -677,6 +683,7 @@ fn sent_message_does_not_skip_detached_history() {
     let mut sent = app.messages["c"][1].clone();
     sent.id = "900000".into();
     tx.send(Event::ComposeResult {
+        id: sent_id(&app),
         channel_id: "c".into(),
         result: Ok(Some(sent.clone())),
     })
@@ -988,6 +995,7 @@ fn failed_read_ack_can_retry_without_overwriting_newer_ack() {
         .send(Event::AckFailed {
             channel_id: "c".into(),
             message_id: "old".into(),
+            refused: false,
         })
         .unwrap();
     app.poll();
@@ -999,6 +1007,7 @@ fn failed_read_ack_can_retry_without_overwriting_newer_ack() {
         .send(Event::AckFailed {
             channel_id: "c".into(),
             message_id: "100000".into(),
+            refused: false,
         })
         .unwrap();
     app.poll();
@@ -1657,6 +1666,7 @@ fn translated_outgoing_is_sent_only_for_current_successful_request() {
     app.compose_submissions.insert(
         "c".into(),
         ComposeSubmission {
+            id: 1,
             content: "$en こんにちは".into(),
             reply: None,
             editing: None,
@@ -1696,6 +1706,7 @@ fn failed_translation_retains_original_draft() {
     app.compose_submissions.insert(
         "c".into(),
         ComposeSubmission {
+            id: 1,
             content: "$en 原文".into(),
             reply: None,
             editing: None,
@@ -2618,6 +2629,7 @@ fn opened_channel_hides_marks_and_restores_them_if_ack_fails() {
     tx.send(Event::AckFailed {
         channel_id: "c".into(),
         message_id: "100000".into(),
+        refused: false,
     })
     .unwrap();
     app.poll();
@@ -3150,4 +3162,198 @@ fn tall_phone_screenshot_gets_more_height_in_chat() {
     // 大きい画像の設定でも 720 で止める
     let (_, h) = crate::app::fit_media(Some(1080), Some(2400), (640.0, 480.0)).unwrap();
     assert_eq!(h, 720.0);
+}
+
+/// 断られた既読は送り直さず、同じチャンネルの新しい既読もしばらく送らない
+#[test]
+fn a_refused_ack_is_not_sent_again() {
+    let mut app = bench_app(1);
+    let (events, ev) = std::sync::mpsc::channel();
+    let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    app.sync_read_state(true);
+    assert!(matches!(rx.try_recv(), Ok(Cmd::Ack { .. })));
+    events
+        .send(Event::AckFailed {
+            channel_id: "c".into(),
+            message_id: "100000".into(),
+            refused: true,
+        })
+        .unwrap();
+    app.poll();
+    let mut newer = app.messages["c"][0].clone();
+    for _ in 0..100 {
+        app.read_state.last_ack = None;
+        app.sync_read_state(true);
+    }
+    newer.id = "100009".into();
+    app.messages.get_mut("c").unwrap().push(newer);
+    app.sync_read_state(true);
+    assert!(rx.try_recv().is_err());
+}
+
+/// 送信中の Enter の連打では 1 通だけ送る。終わったあとの同じ文は、続けて送れる
+#[test]
+fn mashing_enter_sends_once_but_repeating_a_message_is_allowed() {
+    let mut app = bench_app(1);
+    let (events, ev) = std::sync::mpsc::channel();
+    let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    for _ in 0..3 {
+        for _ in 0..20 {
+            app.submit_compose("c".into(), "hello".into());
+        }
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Send { content, .. }) if content == "hello"));
+        assert!(rx.try_recv().is_err());
+        events
+            .send(Event::ComposeResult {
+                id: sent_id(&app),
+                channel_id: "c".into(),
+                result: Ok(None),
+            })
+            .unwrap();
+        app.poll();
+    }
+}
+
+/// 長文は、確認するまで 1 通も送らない。やめても本文は残る
+#[test]
+fn long_messages_are_split_only_after_confirmation() {
+    let mut app = bench_app(1);
+    app.plugins.reload(&["split-large-messages".into()]);
+    let (_events, ev) = std::sync::mpsc::channel();
+    let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    app.sel_channel = Some("c".into());
+    let long = "あ".repeat(4500);
+    app.submit_compose("c".into(), long.clone());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.pending_split.as_ref().map(|s| s.parts), Some(3));
+    assert_eq!(app.input, long);
+    app.pending_split = None;
+    app.confirm_split();
+    assert!(rx.try_recv().is_err(), "やめたあとは送らない");
+    let input = std::mem::take(&mut app.input);
+    app.submit_compose("c".into(), input);
+    app.confirm_split();
+    app.confirm_split();
+    assert!(matches!(rx.try_recv(), Ok(Cmd::Send { extra, .. }) if extra.before.len() == 2));
+    assert!(rx.try_recv().is_err());
+    assert!(app.input.is_empty());
+}
+
+/// チャンネル "c" で送っているものの番号
+fn sent_id(app: &App) -> u64 {
+    app.compose_submissions.get("c").map_or(0, |s| s.id)
+}
+
+/// before_send・on_send は 1 回だけ通す（確認のたびに止めるプラグインでも、長文を送れる）
+#[test]
+fn confirming_a_split_does_not_run_plugin_hooks_again() {
+    let mut app = bench_app(1);
+    app.plugins
+        .reload(&["split-large-messages".into(), "hold-your-tongue".into()]);
+    let (_events, ev) = std::sync::mpsc::channel();
+    let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    app.sel_channel = Some("c".into());
+    app.submit_compose("c".into(), "あ".repeat(4500));
+    let split = app.pending_split.as_mut().unwrap();
+    split.content.push('!');
+    app.confirm_split();
+    assert!(
+        matches!(rx.try_recv(), Ok(Cmd::Send { content, .. }) if content.ends_with('!')),
+        "確認した本文をそのまま送る"
+    );
+    app.compose_submissions.clear();
+    // 確認の間に書き換えたら、送らずに確認し直す
+    app.submit_compose("c".into(), "あ".repeat(4500));
+    app.input.push_str(&"い".repeat(3000));
+    app.confirm_split();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.pending_split.as_ref().map(|s| s.parts), Some(4));
+    app.leave_channel();
+    assert!(app.pending_split.is_none());
+}
+
+/// プラグインの送信の結果は、同じチャンネルで送っている自分のメッセージに当てはめない
+#[test]
+fn plugin_send_results_do_not_touch_my_message() {
+    let mut app = bench_app(1);
+    let (events, ev) = std::sync::mpsc::channel();
+    let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    app.me = Some(app.messages["c"][0].author.clone());
+    app.sel_channel = Some("1".into());
+    app.run_plugin_actions(vec![crate::plugins::Action::Send(
+        "1".into(),
+        "from plugin".into(),
+        "p".into(),
+    )]);
+    let Ok(Cmd::Send { id: plugin, .. }) = rx.try_recv() else {
+        panic!("送られていない")
+    };
+    app.submit_compose("1".into(), "mine".into());
+    events
+        .send(Event::ComposeResult {
+            id: plugin,
+            channel_id: "1".into(),
+            result: Err(()),
+        })
+        .unwrap();
+    app.poll();
+    assert!(!app.compose_submissions["1"].failed);
+    let (_, text) = app.info_dialog.take().unwrap();
+    assert!(text.contains("from plugin"), "本文を失わない");
+}
+
+/// 失敗と伝えて入力欄に戻したあとで届いたと分かったら、もう一度送らないよう消す
+#[test]
+fn a_late_confirmation_clears_the_restored_text() {
+    let mut app = bench_app(1);
+    let (events, ev) = std::sync::mpsc::channel();
+    let (cmd, _rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    app.sel_channel = Some("c".into());
+    app.submit_compose("c".into(), "hello".into());
+    let id = sent_id(&app);
+    let result = |result| Event::ComposeResult {
+        id,
+        channel_id: "c".into(),
+        result,
+    };
+    events.send(result(Err(()))).unwrap();
+    app.poll();
+    assert!(app.restore_compose("c"));
+    assert_eq!(app.input, "hello");
+    events.send(result(Ok(None))).unwrap();
+    app.poll();
+    assert!(app.input.is_empty());
+}
+
+/// 既読の失敗が続いたら、送り直すのをやめる
+#[test]
+fn failing_acks_give_up() {
+    let mut app = bench_app(1);
+    let (events, ev) = std::sync::mpsc::channel();
+    let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.backend = Some(Backend { cmd, ev });
+    let mut sent = 0;
+    for _ in 0..50 {
+        app.read_state.last_ack = None;
+        app.read_state.ack_retry_at.clear();
+        app.sync_read_state(true);
+        if rx.try_recv().is_ok() {
+            sent += 1;
+            events
+                .send(Event::AckFailed {
+                    channel_id: "c".into(),
+                    message_id: "100000".into(),
+                    refused: false,
+                })
+                .unwrap();
+        }
+        app.poll();
+    }
+    assert_eq!(sent, ACK_ATTEMPTS);
 }

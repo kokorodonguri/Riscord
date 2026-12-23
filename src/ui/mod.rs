@@ -1785,6 +1785,7 @@ impl Root {
                 && self.app.switcher.is_none()
                 && self.app.pending_delete.is_none()
                 && self.app.confirm_leave.is_none()
+                && self.app.pending_split.is_none()
                 && self.app.support.prompt.is_none()
                 && self.app.popup.is_none()
                 && self.image_preview.is_none()
@@ -1840,7 +1841,10 @@ impl Root {
     /// Enter で入力欄の中身を送る（文字数の上限を超えていたら送らずに知らせる）
     fn submit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 削除・退出の確認中の Enter は確認のほうに使う（送信と確定が両方起きないように）
-        if self.app.pending_delete.is_some() || self.app.confirm_leave.is_some() {
+        if self.app.pending_delete.is_some()
+            || self.app.confirm_leave.is_some()
+            || self.app.pending_split.is_some()
+        {
             return;
         }
         let a = &mut self.app;
@@ -2048,6 +2052,16 @@ impl Root {
                 cx.stop_propagation();
                 cx.notify();
             }
+            return;
+        }
+        if self.app.pending_split.is_some() {
+            // Enter の連打で確認まで通り抜けないよう、送るのはボタンだけにする。
+            // 後ろの入力欄やショートカットにもキーを渡さない
+            if k.key == "escape" {
+                self.app.pending_split = None;
+            }
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         let m = &k.modifiers;
@@ -2271,7 +2285,12 @@ impl Root {
     /// どこにもフォーカスが無いときに文字を打ったら入力欄へ（その文字ごと渡す）
     fn on_key_bubble(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let a = &self.app;
-        if !a.in_home() || a.settings_open || a.switcher.is_some() || a.pending_delete.is_some() {
+        if !a.in_home()
+            || a.settings_open
+            || a.switcher.is_some()
+            || a.pending_delete.is_some()
+            || a.pending_split.is_some()
+        {
             return;
         }
         if !self.focus.is_focused(window)

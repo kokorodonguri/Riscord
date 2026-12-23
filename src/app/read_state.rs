@@ -23,6 +23,8 @@ pub struct ReadState {
     pub hidden_read_marks: HashMap<String, HiddenReadMarks>,
     /// API エラー後の再試行時刻
     pub ack_retry_at: HashMap<String, std::time::Instant>,
+    /// 既読を続けて送れなかった回数
+    pub ack_failures: HashMap<String, u32>,
     /// 既読通知の送信間隔を制限するための時刻
     pub last_ack: Option<std::time::Instant>,
     /// チャンネルごとのメンション数と所属サーバー

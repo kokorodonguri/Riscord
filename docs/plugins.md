@@ -2,11 +2,11 @@
 
 Riscord プラグイン API 1 は Lua 5.4 を使います。`examples/plugins/hello` を設定フォルダの `riscord/plugins/hello` にコピーし、設定の「プラグイン」で有効にしてください。Linux の通常の場所は `~/.config/riscord/plugins/` です。プラグインを変更したら「読み込み直す」を押します。エラーは同じ画面に表示されます。デモモードでは独立した一時設定フォルダを使用します。
 
-各フォルダには `plugin.toml` と Lua のエントリファイルを置きます。マニフェストの必須項目は `id`、`name`、`version`、`api = 1`、`entry` です。`description` は任意です。ID は英小文字、数字、`-`、`_` のみで、他のプラグインと重複できません。エントリファイルはプラグインフォルダの中に置いてください。既存の BetterDiscord プラグインは動作しません。
+各フォルダには `plugin.toml` と Lua のエントリファイルを置きます。マニフェストの必須項目は `id`、`name`、`version`、`api = 1`、`entry` です。`description` と `permissions` は任意です。Discord への通信が起きる操作は、`permissions` に書いたものだけ使えます（`send`・`status`・`navigate`）。書いていない操作を呼ぶとエラーになります。ID は英小文字、数字、`-`、`_` のみで、他のプラグインと重複できません。エントリファイルはプラグインフォルダの中に置いてください。既存の BetterDiscord プラグインは動作しません。
 
 エントリファイルは以下の任意の項目を持つテーブルを返します。コールバックでエラーが発生すると、そのプラグインは停止し、管理画面にエラーが表示されます。エラーで停止したときは `stop()` は呼ばれません（積まれていた操作も捨てられます）。
 
-- `start()` / `stop()`: 有効化時 / 無効化・再読み込み時。`stop()` の中で積んだ操作（状態を戻すなど）も実行されます（終了時を除く）。エラーで停止したときは `stop()` は呼ばれないので、状態を戻す処理に頼りすぎないでください。
+- `start()` / `stop()`: 有効化時 / 無効化・再読み込み時。`stop()` の中で積んだ操作（コピーなど）も実行されます（終了時を除く）。メッセージの送信と状態の変更はできません。エラーで停止したときは `stop()` は呼ばれないので、状態を戻す処理に頼りすぎないでください。
 - `voice_panel(call)`: ボイス接続中、左下の接続欄に表示する文字列か `nil` を返します。`call` には `channel_id`、`guild_id`（DM は `nil`）、接続確立からの整数秒 `elapsed_seconds` が入ります。表示更新時に呼ばれるため、副作用を起こさないでください。
 - `on_message(message)`: 新着メッセージ。`message` は `id`, `channel_id`, `guild_id`, `author_id`, `author_name`, `author_username`, `bot`, `content`, `timestamp`, `mention_everyone`, `mentions`（ユーザー ID の配列）, `attachments`（URL の配列）, `reply_to` を持つテーブルです。履歴の読み込みでは呼ばれません。
 - `before_send(content, channel_id)`: 送信を止める理由の文字列を返せます（300 文字を超える分は切られます）。`nil` は送信を続行します。手入力の送信と、プラグインの `riscord.send_message` の両方に適用されます。
@@ -25,11 +25,11 @@ Riscord プラグイン API 1 は Lua 5.4 を使います。`examples/plugins/he
 
 - `riscord.api_version`: API バージョン（1）。
 - `riscord.language()`: Riscord の表示言語（`"ja"`・`"en"`・`"zh"` のどれか。`"zh"` は簡体字中国語）。設定で切り替えられるので、ページや表示を作るたびに呼んでください。
-- `riscord.send_message(channel_id, content)`: メッセージを送信待ちに追加します。手入力と同じく `before_send` と `on_send` を通ります。自動送信（受信やタイマーなどから送るもの）は、いま開いているチャンネルあてのものだけ送られます（ほかのチャンネルあては捨てられます）。また全プラグイン合計で 1 分間に 5 件までで、超えるとそのプラグインはエラーで停止します。コマンド・メッセージの操作・ページの操作の中で送ったものは、1 回の操作につき 3 件まで数えません。信頼できるプラグインのみ有効にしてください。送信結果の通知は現在ありません。
+- `riscord.send_message(channel_id, content)`: メッセージを送信待ちに追加します。`plugin.toml` に `permissions = ["send"]` が必要です。使えるのは、コマンド・メッセージの操作（`run`）・`on_action` の中だけで、1 回の操作につき 1 件までで、2 件目からは自動送信と同じく断られます。受信・タイマー・`start()` などからの自動送信は送られず、`false` が返ります（送信待ちに入ったときは `true`）。手入力と同じく `before_send` と `on_send` を通ります。Discord に届いたかの通知は現在ありません。
 - `riscord.notify(title, body)` / `riscord.show_info(title, body)`: 通知または情報画面を表示します。2 つ合わせて全プラグイン合計で 1 分間に 20 回までで、超えた分は黙って捨てられます。デスクトップ通知は一度に 3 件までしか出ず、見出しは 100 文字・本文は 400 文字で切られます。
 - `riscord.copy(text)` / `riscord.insert(text)`: クリップボードにコピー、または入力欄に挿入します。
 - `riscord.open_url(url)`: `http://`・`https://`・`steam://` の URL を開きます。コマンド・メッセージの操作（`run`）・`on_action` の中でだけ使えます。受信や削除の通知・タイマーなどから呼ぶとエラーになります（本文を URL に入れて外へ送れないようにするため）。
-- `riscord.open_channel(id)` / `riscord.set_status(status)`: チャンネルを開くか、`online`・`idle`・`dnd`・`invisible` に状態を変更します。
+- `riscord.open_channel(id)` / `riscord.set_status(status)`: チャンネルを開くか、`online`・`idle`・`dnd`・`invisible` に状態を変更します。それぞれ `permissions` に `"navigate"`・`"status"` が必要です。`send_message` と同じく、ユーザーの操作の中でだけ使えます。
 - `riscord.play_sound(name)` / `riscord.speak(text)`: サウンドを再生、またはテキストを読み上げます。
 - `open_url`・`speak`・`set_status`・`copy` は全プラグイン合計で 1 分間に 20 回までです。超えた分は黙って捨てられます。
 - `riscord.now()`: Unix 時刻のミリ秒を返します。`riscord.date(format, seconds, utc)` は指定時刻（秒、省略時は現在）を整形します。
@@ -39,6 +39,7 @@ Riscord プラグイン API 1 は Lua 5.4 を使います。`examples/plugins/he
 
 実行の制限:
 
+- 自動での送信・状態の変更・チャンネルの移動を 1 分に 5 回試すと、プラグインが停止します。
 - 使える標準ライブラリは `table`・`string`・`math`・`utf8` と基本関数だけです。`pcall`・`xpcall`・`load`・`loadfile`・`dofile`・`require`・`collectgarbage` は消してあります（エラーは捕まえられず、そのままプラグインが停止します）。`io`・`os`・`package`・`debug`・`coroutine` もありません。
 - エントリファイルは文字のスクリプトとして読み込みます（コンパイル済みのバイトコードは読み込めません）。1 MiB までです。
 - メモリはプラグインごとに 16 MiB までです。

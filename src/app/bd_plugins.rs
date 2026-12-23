@@ -113,6 +113,9 @@ impl App {
     }
 }
 
+/// PeekMessageLinks が同時に読みに行く数。残りは、前の結果が届いたあとの描画で頼む
+const MAX_PEEK_REQUESTS: usize = 2;
+
 pub fn send_extra(
     p: &crate::plugins::Plugins,
     premium: Option<u8>,
@@ -676,7 +679,7 @@ impl App {
             } else if let Some(p) = self.peeks.get(&key) {
                 out.push((cid, mid, p.as_deref().cloned()));
             } else if !self.peek_requests.values().any(|k| *k == key)
-                && self.peek_requests.len() < 20
+                && self.peek_requests.len() < MAX_PEEK_REQUESTS
             {
                 let id = self.api(net::ApiCall::GetMessages {
                     channel_id: cid.clone(),

@@ -51,6 +51,7 @@ const SETTINGS_SECTIONS: [&[crate::i18n::Tr]; 6] = [
         trc!("アクティビティ", "Activity", "活动"),
         trc!("別のアカウント", "Other Accounts", "其他账号"),
         trc!("利用統計", "Usage statistics", "使用统计"),
+        trc!("通信の記録", "Request log", "通信记录"),
         trc!("バージョン", "Version", "版本"),
     ],
     &[
@@ -906,6 +907,15 @@ impl Root {
                     cx.notify();
                 })),
             )).into_any_element());
+        pages.push(section(2, tr!("通信の記録", "Request log", "通信记录"))
+            .child(row(
+                tr!("Discord との通信の記録", "Log of requests to Discord", "与 Discord 的通信记录"),
+                Some(tr!("アカウントを制限されたときに原因を調べるための記録です。この PC にだけ保存し、どこにも送りません。トークン・本文・検索語・ID は含みません。", "Helps find the cause if your account gets restricted. Stored only on this PC and never sent anywhere. It contains no tokens, messages, search terms or IDs.", "用于在账号受限时查找原因。仅保存在这台电脑上，不会发送到任何地方。不包含令牌、消息正文、搜索词或 ID。").into()),
+                action_button("open_request_log", IconName::Folder, tr!("通信の記録を開く", "Open Request Log", "打开通信记录"))
+                    .on_click(cx.listener(|this, _, _, _| this.app.open_request_log())),
+            ))
+            .child(self.net_stats(cx))
+            .into_any_element());
         let version = match crate::commits::build_short() {
             Some(sha) => format!("Riscord v{} ({sha})", crate::update::current_version()),
             None => format!("Riscord v{}", crate::update::current_version()),
@@ -918,6 +928,147 @@ impl Root {
                 .into_any_element(),
         );
         pages
+    }
+
+    /// 開発者向けの通信の統計（件数だけ。起動し直すと 0 に戻る）
+    fn net_stats(&mut self, cx: &mut Context<Self>) -> Div {
+        let open = self.app.show_net_stats;
+        let mut out = div().child(row(
+            tr!(
+                "通信の統計（開発者向け）",
+                "Request statistics (developer)",
+                "通信统计（开发者）"
+            ),
+            Some(
+                tr!(
+                    "起動してからの件数です。内容や ID は記録しません。",
+                    "Counts since launch. No content or IDs are recorded.",
+                    "自启动以来的次数。不记录内容或 ID。"
+                )
+                .into(),
+            ),
+            toggle_switch("net_stats_switch", open).on_click(cx.listener(move |this, _, _, cx| {
+                this.app.show_net_stats = !open;
+                cx.notify();
+            })),
+        ));
+        if !open {
+            return out;
+        }
+        let Some(s) = self.app.net_account.as_ref().map(|a| a.snapshot()) else {
+            return out;
+        };
+        // 開いている間だけ、数字を新しくする
+        let now = std::time::Instant::now();
+        if self.app.net_stats_at.is_none_or(|t| t <= now) {
+            let wait = Duration::from_secs(2);
+            self.app.net_stats_at = Some(now + wait);
+            self.app.repaint_after(wait);
+        }
+        let item = |label: String, value: String| {
+            div()
+                .flex()
+                .justify_between()
+                .gap(z(16.0))
+                .child(line(label, 13.0, MUTED()).flex_1().min_w_0())
+                .child(line(value, 13.0, TEXT()).flex_none())
+        };
+        let mut card = settings_card(None)
+            .mb(z(24.0))
+            .flex()
+            .flex_col()
+            .gap(z(6.0));
+        for (label, value) in [
+            (
+                tr!(
+                    "REST（直近 1 分）",
+                    "REST (last minute)",
+                    "REST（最近 1 分钟）"
+                ),
+                s.rest_per_minute as u64,
+            ),
+            (
+                tr!(
+                    "Gateway 送信（直近 1 分）",
+                    "Gateway sends (last minute)",
+                    "Gateway 发送（最近 1 分钟）"
+                ),
+                s.gateway_per_minute as u64,
+            ),
+            (
+                tr!("429（レート制限）", "429 (rate limited)", "429（速率限制）"),
+                s.rate_limited,
+            ),
+            (
+                tr!("401（認証）", "401 (unauthorized)", "401（未授权）"),
+                s.unauthorized,
+            ),
+            (
+                tr!("403（権限）", "403 (forbidden)", "403（禁止）"),
+                s.forbidden,
+            ),
+            (
+                tr!("Gateway の再接続", "Gateway reconnects", "Gateway 重新连接"),
+                s.reconnects,
+            ),
+            (
+                tr!(
+                    "まとめた重複リクエスト",
+                    "Duplicate requests merged",
+                    "已合并的重复请求"
+                ),
+                s.deduped,
+            ),
+            (
+                tr!("順番待ちのリクエスト", "Requests waiting", "等待中的请求"),
+                s.pending as u64,
+            ),
+            (
+                tr!("送信中のリクエスト", "Requests in progress", "进行中的请求"),
+                s.active as u64,
+            ),
+            (
+                tr!("Gateway の接続", "Gateway connections", "Gateway 连接"),
+                s.connections as u64,
+            ),
+        ] {
+            card = card.child(item(label.to_string(), value.to_string()));
+        }
+        let stops = if s.stops.is_empty() {
+            tr!("なし", "None", "无").to_string()
+        } else {
+            s.stops.join(" / ")
+        };
+        card = card.child(text(
+            tr!(
+                "停止理由: {stops}",
+                "Paused because: {stops}",
+                "停止原因：{stops}",
+            ),
+            13.0,
+            if s.stops.is_empty() { MUTED() } else { RED() },
+        ));
+        // 種類が多くても画面を埋めないよう、多いものだけ出す
+        for (title, list) in [
+            (
+                tr!("エンドポイント別", "By endpoint", "按端点"),
+                &s.endpoints,
+            ),
+            (
+                tr!("プラグイン別の送信", "Sent by plugins", "按插件发送"),
+                &s.plugins,
+            ),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            card = card.child(line(title, 13.0, WHITE()).mt(z(8.0)));
+            for (name, n) in list.iter().take(20) {
+                card = card.child(item(name.clone(), n.to_string()));
+            }
+        }
+        out = out.child(card);
+        out
     }
 
     /// サポートサーバーに参加する（Discord のときだけ）
@@ -2013,8 +2164,9 @@ impl Root {
         } else {
             tr!("無効", "Disabled", "已禁用")
         };
+        let permissions: Vec<&str> = p.manifest.permissions.iter().map(|p| p.label()).collect();
         let meta = format!(
-            "{}{} · {} · {}",
+            "{}{} · {} · {}{}",
             if p.manifest.bd {
                 "BetterDiscord · "
             } else {
@@ -2023,6 +2175,15 @@ impl Root {
             p.manifest.id,
             p.manifest.version,
             status,
+            if permissions.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · {}: {}",
+                    tr!("権限", "Permissions", "权限"),
+                    permissions.join(", ")
+                )
+            },
         );
         let error = p.error.clone();
         let has_page = p.has_page();

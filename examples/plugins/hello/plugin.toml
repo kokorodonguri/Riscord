@@ -4,3 +4,4 @@ version = "1.0.0"
 description = "プラグイン API の使い方"
 api = 1
 entry = "main.lua"
+permissions = ["send"]

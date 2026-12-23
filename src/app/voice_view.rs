@@ -350,6 +350,10 @@ mod tests {
         let (tx, ev) = std::sync::mpsc::channel();
         let (cmd, _rx) = tokio::sync::mpsc::unbounded_channel();
         app.backend = Some(Backend { cmd, ev });
+        // つながる前に頼んだ参加は、あとで勝手に行わないよう断る
+        app.join_voice(Some("g".into()), "v".into(), false);
+        assert!(app.voice_status.is_none());
+        app.gateway_status = crate::net::STATUS_CONNECTED.into();
         app.join_voice(Some("g".into()), "v".into(), false);
         tx.send(Event::Voice(VoiceStatus::Error("udp".into())))
             .unwrap();

@@ -28,9 +28,19 @@ mod android;
 #[allow(dead_code)]
 #[path = "../../../src/gateway.rs"]
 mod gateway;
+#[path = "../../../src/net/guard.rs"]
+mod guard;
 #[path = "../../../src/net/inflate.rs"]
 mod inflate;
+// 統計の一部はデスクトップの設定画面だけで使う
+#[allow(dead_code)]
+#[path = "../../../src/net/limiter.rs"]
+mod limiter;
 pub mod mobile;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../src/net/mock.rs"]
+mod mock;
 #[path = "../../../src/net/rest.rs"]
 pub mod rest;
 

@@ -438,6 +438,11 @@ pub fn open_url(url: &str) {
 /// フォルダをファイルマネージャで開く
 pub fn open_folder(path: &std::path::Path) {
     let _ = std::fs::create_dir_all(path);
+    open_file(path);
+}
+
+/// ファイルを既定のアプリで開く
+pub fn open_file(path: &std::path::Path) {
     #[cfg(windows)]
     let cmd = "explorer";
     #[cfg(target_os = "macos")]

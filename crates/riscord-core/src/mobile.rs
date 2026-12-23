@@ -1,7 +1,6 @@
 //! Mobile transport. Owns credentials, reconnects the gateway, and reuses desktop REST routes.
 use crate::{login::LoginEvent, rest::ApiCall};
-use anyhow::{bail, Result};
-use futures_util::SinkExt;
+use anyhow::Result;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -10,8 +9,9 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
-/// これだけつながっていたら、次の再接続の待ち時間を 1 秒に戻す
-const STABLE_CONNECTION: Duration = Duration::from_secs(60);
+/// レート制限と順番待ちに使ってよい時間（これより長く待てと言われたら、そのまま利用者に伝える）
+const MAX_WAIT: Duration = Duration::from_secs(10);
+const UPLOAD_WAIT: Duration = Duration::from_secs(60);
 use tokio_tungstenite::tungstenite::Message;
 
 const API: &str = "https://discord.com/api/v10";
@@ -63,6 +63,9 @@ pub struct Client {
     token: Mutex<String>,
     status: Mutex<String>,
     http: reqwest::Client,
+    /// REST の土台とゲートウェイ（テストでは手元のサーバー）
+    base: String,
+    gateway_url: String,
     events: Mutex<VecDeque<Value>>,
     notify: tokio::sync::Notify,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -112,6 +115,8 @@ impl Client {
                 .user_agent(concat!("Riscord/", env!("CARGO_PKG_VERSION"), " (Android)"))
                 .build()
                 .expect("http"),
+            base: API.into(),
+            gateway_url: GATEWAY.into(),
             events: Mutex::new(VecDeque::new()),
             notify: tokio::sync::Notify::new(),
             task: Mutex::new(None),
@@ -324,6 +329,7 @@ impl Client {
             self.stop_connection();
             let gen = self.connect_gen.load(SeqCst);
             self.attempt.store(attempt, SeqCst);
+            crate::limiter::for_token(&token).allow_login();
             *self.token.lock().unwrap() = token;
             if let Some(status) = status.filter(|s| valid_status(s)) {
                 *self.status.lock().unwrap() = status.into();
@@ -416,18 +422,43 @@ impl Client {
             "無効なAPIパス"
         );
         let token = self.token.lock().unwrap().clone();
-        let url = format!("{API}{path}");
-        send_retrying(|| {
-            let req = self
-                .http
-                .request(method.clone(), &url)
-                .header("Authorization", &token);
-            match &body {
-                Some(body) => req.json(body),
-                None => req,
-            }
-        })
-        .await
+        self.send(&token, method, path, body.as_ref(), None).await
+    }
+    /// form があれば添付付きで送る
+    async fn send(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        form: Option<&(dyn Fn() -> reqwest::multipart::Form + Send + Sync)>,
+    ) -> Result<Value> {
+        let call = crate::limiter::Call {
+            http: &self.http,
+            base: &self.base,
+            token,
+            discord: true,
+            method,
+            path,
+            body,
+            upload: form.is_some(),
+            max_wait: if form.is_some() {
+                UPLOAD_WAIT
+            } else {
+                MAX_WAIT
+            },
+        };
+        let sent = crate::limiter::for_token(token)
+            .send(&call, &Notices(self), |req| match (form, body) {
+                (Some(form), _) => req.multipart(form()),
+                (None, Some(body)) => req.json(body),
+                (None, None) => req,
+            })
+            .await;
+        match sent {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null)),
+            Err(e) => Err(user_error(e)),
+        }
     }
     /// 添付を送る。file は呼び出し側から所有権を受け取り、上限まで読む
     pub async fn upload(
@@ -437,6 +468,7 @@ impl Client {
         file: std::fs::File,
         content: &str,
         reply_to: Option<&str>,
+        nonce: Option<&str>,
     ) -> Result<Value> {
         anyhow::ensure!(
             !channel.is_empty() && channel.bytes().all(|b| b.is_ascii_digit()),
@@ -450,60 +482,70 @@ impl Client {
         })
         .await??;
         anyhow::ensure!(bytes.len() as u64 <= UPLOAD_LIMIT, "添付は10MBまでです");
-        let payload = upload_payload(channel, filename, content, reply_to)?.to_string();
+        let payload = upload_payload(channel, filename, content, reply_to, nonce)?.to_string();
         let token = self.token.lock().unwrap().clone();
-        let url = format!("{API}/channels/{channel}/messages");
-        send_retrying(|| {
-            // 送り直すときは作り直す（multipart の本文は使い回せない）
+        // 送り直すときは作り直す（multipart の本文は使い回せない）
+        let form = || {
             let part =
                 reqwest::multipart::Part::bytes(bytes.clone()).file_name(filename.to_owned());
-            let form = reqwest::multipart::Form::new()
+            reqwest::multipart::Form::new()
                 .text("payload_json", payload.clone())
-                .part("files[0]", part);
-            self.http
-                .post(&url)
-                .header("Authorization", &token)
-                .multipart(form)
-        })
-        .await
+                .part("files[0]", part)
+        };
+        let path = format!("/channels/{channel}/messages");
+        self.send(&token, reqwest::Method::POST, &path, None, Some(&form))
+            .await
     }
     async fn gateway(self: Arc<Self>, mut commands: tokio::sync::mpsc::UnboundedReceiver<Value>) {
-        let mut session = GatewaySession::default();
+        let token = self.token.lock().unwrap().clone();
+        let account = crate::limiter::for_token(&token);
+        let mut session = GatewaySession {
+            on_send: Some({
+                let account = account.clone();
+                Arc::new(move |op| account.gateway_sent(op))
+            }),
+            ..Default::default()
+        };
+        // 前の接続が閉じ終わるまで待つ（同じアカウントで 2 本つながないように）
+        let slot = account.gateway.clone().acquire_owned();
+        let Some(_only) = session.queue_while(&mut commands, slot).await else {
+            return;
+        };
         // pause の前のセッションがあれば RESUME で再開する（無効なら Discord が INVALID_SESSION を返し identify し直す）
         if let Some(saved) = self.resume_state.lock().unwrap().clone() {
             session.id = saved.id;
             session.seq = saved.seq;
             session.resume_url = saved.url;
         }
-        // つながらなかった回数（Hello が届いたら数え直す）と、identify が READY まで行かなかった回数は別に数える
-        // （デスクトップの src/net.rs と同じ考え方）
-        let mut conn_failures: u32 = 0;
-        let mut identify_failures: u32 = 0;
+        let mut backoff = crate::gateway::Backoff::default();
         loop {
             self.push(json!({"t":"CONNECTION","d":{"status":"接続中"}}));
             let mut ready_at = None;
             let mut hello = false;
             // 今回は再開ではなく identify を送る接続か
             let identifying = session.resumable().is_none();
+            // identify は続けて送らない（ログインのやり直しなども合わせて数える）
+            let wait = account.identify_wait();
+            if identifying
+                && !wait.is_zero()
+                && session
+                    .queue_while(&mut commands, tokio::time::sleep(wait))
+                    .await
+                    .is_none()
+            {
+                return;
+            }
+            session.last_close = None;
             let end = self
                 .connection(&mut session, &mut commands, &mut ready_at, &mut hello)
                 .await
                 .unwrap_or(ConnEnd::Resume);
-            let ready = ready_at.is_some();
-            if hello {
-                conn_failures = 0;
-            }
-            // しばらく安定してつながっていたときだけ identify の待ち時間を戻す。
-            // READY の直後に切られ続ける状態で、数秒おきに identify し続けないように
-            if ready_at.is_some_and(|t: std::time::Instant| t.elapsed() >= STABLE_CONNECTION) {
-                identify_failures = 0;
-            }
-            let identify_failed = identifying && hello && !ready;
             // ログアウトなどで閉じるよう頼まれた: つなぎ直さない
             if session.closing {
                 return;
             }
-            let wait = match end {
+            let session_lost = end == ConnEnd::Reidentify;
+            match end {
                 ConnEnd::Stopped => return,
                 ConnEnd::Fatal(code) => {
                     if code == 4004 {
@@ -513,20 +555,21 @@ impl Client {
                     self.push(json!({"t":"CONNECTION","d":{"status":"未接続"}}));
                     return;
                 }
-                // 再開できない: 一からログインし直す。最低 1〜5 秒、失敗が続けば最長 5 分まで延ばす
-                ConnEnd::Reidentify => {
-                    session.reset_keeping_unsent();
-                    self.resume_state.lock().unwrap().take();
-                    identify_failures = identify_failures.saturating_add(1);
-                    reidentify_delay(identify_failures - 1)
-                }
-                ConnEnd::Resume if identify_failed => {
-                    identify_failures = identify_failures.saturating_add(1);
-                    reidentify_delay(identify_failures - 1)
-                }
-                ConnEnd::Resume => reconnect_delay(conn_failures),
+                ConnEnd::Resume | ConnEnd::Reidentify => {}
+            }
+            let attempt = crate::gateway::Attempt {
+                identifying,
+                hello,
+                ready_for: ready_at.map(|t| t.elapsed()),
+                session_lost,
+                close: session.last_close,
             };
-            conn_failures = conn_failures.saturating_add(1);
+            let wait = backoff.next(&attempt, &mut session);
+            // 再開をあきらめたら、pause 用に写しておいたセッションも捨てる
+            if session.resumable().is_none() {
+                self.resume_state.lock().unwrap().take();
+            }
+            account.stats.update(|s| s.reconnects += 1);
             self.push(json!({"t":"CONNECTION","d":{"status":"再接続待ち"}}));
             // 待っている間に届いたコマンドも受け取った時刻つきで溜める（古い VC の参加を後から送らないように）
             if session
@@ -542,7 +585,7 @@ impl Client {
         &self,
         session: &mut GatewaySession,
         commands: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
-        ready_at: &mut Option<std::time::Instant>,
+        ready_at: &mut Option<tokio::time::Instant>,
         hello: &mut bool,
     ) -> Result<ConnEnd> {
         let base = session
@@ -551,7 +594,7 @@ impl Client {
             .filter(|_| session.resumable().is_some())
             // Discord 以外の接続先へはトークンを送らない
             .filter(|u| crate::gateway::is_discord_gateway_url(u))
-            .unwrap_or(GATEWAY)
+            .unwrap_or(&self.gateway_url)
             .trim_end_matches('/')
             .to_owned();
         // つながるまで（最長で 1 分ほど）の間に届いたコマンドも、受け取った時刻つきで溜めておく
@@ -568,6 +611,7 @@ impl Client {
             Ok(connection) => connection,
             Err(error) => {
                 if let Some(GatewayClosed(code)) = error.downcast_ref::<GatewayClosed>() {
+                    session.last_close = Some(*code);
                     return Ok(ConnEnd::from_close(*code));
                 }
                 return Err(error);
@@ -577,11 +621,12 @@ impl Client {
         let token = self.token.lock().unwrap().clone();
         let status = self.status.lock().unwrap().clone();
         let identify = if session.resumable().is_none() {
-            json!({"op":2,"d":{"token":token,"properties":{"os":"Android","browser":"Discord Client","device":""},"compress":false,"presence":{"status":status,"activities":[],"since":0,"afk":false}}})
+            json!({"op":2,"d":{"token":token,"properties":{"os":"Android","browser":"Riscord","device":"Riscord"},"compress":false,"presence":{"status":status,"activities":[],"since":0,"afk":false}}})
         } else {
             json!({"op":6,"d":{"token":token,"session_id":session.id,"seq":session.seq}})
         };
-        ws.send(Message::Text(identify.to_string().into())).await?;
+        session.note_sent(identify["op"].as_u64().unwrap_or_default());
+        crate::gateway::send_timed(&mut ws, Message::Text(identify.to_string().into())).await?;
         let end =
             crate::gateway::run_session(ws, inflater, period, session, commands, true, |frame| {
                 let t = frame.t.as_str().unwrap_or_default();
@@ -604,7 +649,7 @@ impl Client {
                     }
                 }
                 if t == "READY" || t == "RESUMED" {
-                    *ready_at = Some(std::time::Instant::now());
+                    *ready_at = Some(tokio::time::Instant::now());
                     self.push(json!({"t":"CONNECTION","d":{"status":"接続済み"}}));
                 }
                 #[cfg(target_os = "android")]
@@ -636,7 +681,10 @@ impl Client {
         Ok(match end {
             crate::gateway::SessionEnd::Resume => ConnEnd::Resume,
             crate::gateway::SessionEnd::Reidentify => ConnEnd::Reidentify,
-            crate::gateway::SessionEnd::Closed(code) => ConnEnd::from_close(code),
+            crate::gateway::SessionEnd::Closed(code) => {
+                session.last_close = Some(code);
+                ConnEnd::from_close(code)
+            }
         })
     }
 }
@@ -661,21 +709,6 @@ impl ConnEnd {
             CloseAction::Resume => ConnEnd::Resume,
         }
     }
-}
-
-/// 再接続までの待ち時間。1, 2, 4 … 秒と延ばして 60 秒で止め、同時に大勢がつなぎ直さないよう少しずらす
-fn reconnect_delay(failures: u32) -> Duration {
-    let secs = (1u64 << failures.min(6)).min(60);
-    Duration::from_millis(secs * 1000 + rand::random::<u64>() % 1000)
-}
-
-/// 一からログインし直すまでの待ち時間（デスクトップの reidentify_delay と同じ）。最低 1〜5 秒待ち、
-/// READY まで届かない失敗が続くほど長く待つ（identify は 1 日 1000 回を超えるとトークンが無効にされる）。
-/// 最長 5 分なので、失敗が続いても 1 日 300 回ほどに収まる
-fn reidentify_delay(failures: u32) -> Duration {
-    let floor = 1000 + rand::random::<u64>() % 4000;
-    let backoff = (1u64 << failures.min(9)).min(300) * 1000 + rand::random::<u64>() % 1000;
-    Duration::from_millis(floor.max(backoff))
 }
 
 /// READY のうち、RESUME に要る部分だけ
@@ -725,8 +758,14 @@ fn upload_payload(
     filename: &str,
     content: &str,
     reply_to: Option<&str>,
+    nonce: Option<&str>,
 ) -> Result<Value> {
-    let mut payload = json!({"content":content,"attachments":[{"id":"0","filename":filename}]});
+    // 送信ごとに違う nonce を付け、同じ送信が二重に届いても 1 通になるようにする。
+    // 結果が分からなかった添付の送り直しでは、画面側が前と同じ nonce を渡す
+    let nonce = nonce
+        .filter(|n| (1..=25).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or_else(|| (rand::random::<u64>() >> 1).to_string(), str::to_owned);
+    let mut payload = json!({"content":content,"attachments":[{"id":"0","filename":filename}],"nonce":nonce,"enforce_nonce":true});
     if let Some(id) = reply_to {
         anyhow::ensure!(
             !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
@@ -771,73 +810,40 @@ fn ui_event(t: &str, raw: Option<&str>) -> Option<Value> {
         .unwrap_or(Value::Null);
     Some(json!({"t":t,"d":d}))
 }
-/// 429 で送り直す回数と、送り直すまで待ってよい長さ（これより長く待てと言われたら、そのまま利用者に伝える）
-const RATE_LIMIT_RETRIES: usize = 2;
-const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(10);
-
-/// 送って結果を読む。429 なら Retry-After だけ待って送り直す（上限つき）
-async fn send_retrying(build: impl Fn() -> reqwest::RequestBuilder) -> Result<Value> {
-    let mut retries = 0;
-    loop {
-        let r = build().send().await?;
-        let status = r.status();
-        let header_wait = retry_after_header(r.headers());
-        let bytes = r.bytes().await?;
-        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        if status.as_u16() == 429 && retries < RATE_LIMIT_RETRIES {
-            if let Some(wait) = retry_wait(&v, header_wait).filter(|w| *w <= RATE_LIMIT_MAX_WAIT) {
-                retries += 1;
-                tokio::time::sleep(wait).await;
-                continue;
-            }
-        }
-        return response(status, &v, header_wait);
+/// 送信を止めたこと・トークンが無効になったことを画面へ知らせる
+struct Notices<'a>(&'a Client);
+impl crate::limiter::Hooks for Notices<'_> {
+    fn paused(&self, paused: &crate::guard::Paused) {
+        self.0
+            .push(json!({"t":"ERROR","d":{"message":paused.to_string()}}));
+    }
+    fn unauthorized(&self) {
+        self.0.push(json!({"t":"AUTH_EXPIRED","d":{}}));
     }
 }
 
-fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-}
-
-/// 本文の retry_after（秒・小数あり）を優先し、無ければ Retry-After ヘッダー
-fn retry_wait(v: &Value, header: Option<Duration>) -> Option<Duration> {
-    v["retry_after"]
-        .as_f64()
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-        .or(header)
-}
-
-fn response(
-    status: reqwest::StatusCode,
-    v: &Value,
-    header_wait: Option<Duration>,
-) -> Result<Value> {
-    if !status.is_success() {
-        match status.as_u16() {
-            401 => return Err(AuthExpired.into()),
-            413 => bail!("ファイルが大きすぎます（10MBまで）"),
-            429 => bail!(
-                "混雑しています。{}秒後に再試行してください。",
-                retry_wait(v, header_wait)
-                    .map(|d| d.as_secs_f64().ceil() as u64)
-                    .unwrap_or(5)
-            ),
-            code => bail!(
-                "Discord HTTP {code}: {}",
-                v["message"].as_str().unwrap_or("操作に失敗しました")
-            ),
+/// 失敗を画面に出す文にする
+fn user_error(e: crate::limiter::ApiError) -> anyhow::Error {
+    use crate::limiter::ApiError;
+    match e {
+        ApiError::Unauthorized => AuthExpired.into(),
+        ApiError::Http(h) if h.status == 413 => {
+            anyhow::anyhow!("ファイルが大きすぎます（10MBまで）")
         }
+        ApiError::Http(h) => anyhow::anyhow!(
+            "Discord HTTP {}: {}",
+            h.status,
+            h.json()["message"].as_str().unwrap_or("操作に失敗しました")
+        ),
+        // 決まった文言は UserFacingError.kt が表示用に直す
+        ApiError::RateLimited(wait) => anyhow::anyhow!(
+            "混雑しています。{}秒後に再試行してください。",
+            wait.as_secs_f64().ceil() as u64
+        ),
+        ApiError::Busy => anyhow::anyhow!("混雑しています。10秒後に再試行してください。"),
+        ApiError::Paused(paused) => anyhow::anyhow!("停止中: {paused}"),
+        e => e.into(),
     }
-    Ok(v.clone())
 }
 fn valid_status(status: &str) -> bool {
     ["online", "idle", "dnd", "invisible"].contains(&status)
@@ -850,14 +856,16 @@ fn text(v: &Value, k: &str) -> String {
 mod tests {
     #[test]
     fn upload_preserves_the_reply_target_and_rejects_invalid_ids() {
-        let reply = super::upload_payload("100", "image.png", "hello", Some("200")).unwrap();
+        let reply =
+            super::upload_payload("100", "image.png", "hello", Some("200"), Some("77")).unwrap();
+        assert_eq!(reply["nonce"], "77", "送り直しでは同じ nonce を使う");
         assert_eq!(reply["message_reference"]["channel_id"], "100");
         assert_eq!(reply["message_reference"]["message_id"], "200");
-        assert!(super::upload_payload("100", "x", "", None)
+        assert!(super::upload_payload("100", "x", "", None, None)
             .unwrap()
             .get("message_reference")
             .is_none());
-        assert!(super::upload_payload("100", "x", "", Some("bad/id")).is_err());
+        assert!(super::upload_payload("100", "x", "", Some("bad/id"), None).is_err());
     }
 
     #[test]
@@ -1013,33 +1021,6 @@ mod tests {
         assert_eq!(close_action(4000), CloseAction::Resume);
         assert_eq!(close_action(1000), CloseAction::Resume);
     }
-    #[test]
-    fn rate_limit_wait_prefers_the_body_and_falls_back_to_the_header() {
-        let header = Some(Duration::from_secs(3));
-        assert_eq!(
-            retry_wait(&json!({"retry_after":0.5}), header),
-            Some(Duration::from_millis(500))
-        );
-        assert_eq!(retry_wait(&Value::Null, header), header);
-        assert_eq!(retry_wait(&json!({"retry_after":-1.0}), None), None);
-        assert_eq!(retry_wait(&json!({"retry_after":1e100}), header), header);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(reqwest::header::RETRY_AFTER, "2".parse().unwrap());
-        assert_eq!(retry_after_header(&headers), Some(Duration::from_secs(2)));
-        headers.insert(reqwest::header::RETRY_AFTER, "1e100".parse().unwrap());
-        assert_eq!(retry_after_header(&headers), None);
-        let err =
-            response(reqwest::StatusCode::TOO_MANY_REQUESTS, &Value::Null, header).unwrap_err();
-        assert!(err.to_string().contains('3'), "{err}");
-    }
-    #[test]
-    fn reidentify_waits_grow_to_five_minutes() {
-        assert!(reidentify_delay(0) >= Duration::from_secs(1));
-        assert!(reidentify_delay(0) <= Duration::from_secs(6));
-        let longest = reidentify_delay(30);
-        assert!(longest >= Duration::from_secs(300) && longest < Duration::from_secs(302));
-        assert!(reconnect_delay(30) < Duration::from_secs(62));
-    }
     #[tokio::test]
     async fn upload_rejects_files_over_the_limit_before_sending() {
         let path = std::env::temp_dir().join(format!("riscord-upload-{}", std::process::id()));
@@ -1047,9 +1028,92 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let err = Client::new()
-            .upload("1", "big.bin", file, "", None)
+            .upload("1", "big.bin", file, "", None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("10MB"), "{err}");
+    }
+
+    use crate::mock::{gateway, http, reply, Behave};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// 手元のサーバーだけにつなぐ Client。レート制限はトークンごとに共有されるので、テストごとに変える
+    fn local(token: &str, base: &str, gateway_url: &str) -> Arc<super::Client> {
+        let mut client = super::Client::new();
+        let c = Arc::get_mut(&mut client).unwrap();
+        c.base = base.into();
+        c.gateway_url = gateway_url.trim_end_matches("/?v=10").into();
+        c.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        *c.token.get_mut().unwrap() = token.into();
+        client
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_long_retry_after_is_kept_and_explained() {
+        let h = http(|_, _| reply(429, r#"{"retry_after":300}"#).header("Retry-After", 300)).await;
+        let c = local("mobile-429", &h.base, "");
+        for _ in 0..5 {
+            let e = c
+                .request(reqwest::Method::GET, "/users/@me/guilds", None)
+                .await
+                .unwrap_err();
+            assert!(e.to_string().starts_with("混雑しています。"), "{e}");
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        assert_eq!(h.count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_invalid_token_stops_requests_and_asks_to_log_in() {
+        let h = http(|_, _| reply(401, "{}")).await;
+        let c = local("mobile-401", &h.base, "");
+        for _ in 0..5 {
+            let e = c
+                .request(reqwest::Method::GET, "/users/@me/guilds", None)
+                .await
+                .unwrap_err();
+            assert!(e.is::<super::AuthExpired>());
+        }
+        assert_eq!(h.count(), 2, "最初の 1 件と、本当に無効かの確認だけ");
+        let events = c.drain().to_string();
+        assert_eq!(events.matches("AUTH_EXPIRED").count(), 1);
+    }
+
+    /// つながるたびに切られても、間隔を空けて 1 本ずつつなぐ
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_gateway_backs_off() {
+        let g = gateway(|_| Behave {
+            close_after: Some(Duration::from_millis(100)),
+            close_code: 4009,
+            ..Default::default()
+        })
+        .await;
+        let c = local("mobile-gateway", "", &g.url);
+        let (_out, commands) = tokio::sync::mpsc::unbounded_channel();
+        let _task = tokio::spawn(c.clone().gateway(commands));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!((2..=30).contains(&g.ops(2)), "{}", g.ops(2));
+        assert_eq!(g.most.lock().unwrap().1, 1);
+        let seen = g.seen.lock().unwrap();
+        assert_eq!(seen[0].2["d"]["properties"]["browser"], json!("Riscord"));
+    }
+
+    /// 画面を開き直したときも、前の接続が閉じ終わってからつなぐ
+    #[tokio::test(start_paused = true)]
+    async fn a_second_gateway_waits_for_the_first() {
+        let g = gateway(|_| Behave::default()).await;
+        let c = local("mobile-two", "", &g.url);
+        let (out, commands) = tokio::sync::mpsc::unbounded_channel();
+        let first = tokio::spawn(c.clone().gateway(commands));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (_out, commands) = tokio::sync::mpsc::unbounded_channel();
+        let _second = tokio::spawn(c.clone().gateway(commands));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(g.connected(), 1);
+        out.send(crate::gateway::close_command()).unwrap();
+        first.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!((g.connected(), g.most.lock().unwrap().1), (2, 1));
     }
 }

@@ -335,8 +335,11 @@ pub struct ProfilePopup {
 }
 
 /// 既読を送る最短の間隔。新着が続いても、この間隔で最新のものだけ送る
-pub const ACK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
+pub const ACK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 const ACK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+/// 既読を断られた（権限がないなど）チャンネルに、次の既読を送るまでの時間
+const ACK_ATTEMPTS: u32 = 5;
+const ACK_REFUSED_DELAY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// 過去ログの読み足し
 #[derive(Default)]
@@ -519,7 +522,21 @@ impl MessageChange {
     }
 }
 
+/// 何通かに分けないと送れない長文。確認されるまで送らない（本文は入力欄に残してある）
+pub struct PendingSplit {
+    pub channel_id: String,
+    /// 何通になるか
+    pub parts: usize,
+    /// 確認を出したときの入力欄の中身。変わっていたら確認し直す
+    typed: String,
+    /// 確認が取れたら送る本文（プラグインの変換のあと）
+    content: String,
+}
+
+#[derive(Default)]
 pub struct ComposeSubmission {
+    /// 送信ごとに違う番号（Cmd::Send の id）。まだ送っていなければ 0
+    pub id: u64,
     pub content: String,
     pub reply: Option<Message>,
     pub editing: Option<Message>,
@@ -681,6 +698,24 @@ pub struct App {
     pub clipboard_out: Option<String>,
     /// 最後に「入力中」を送ったチャンネルと時刻
     pub typing_sent: Option<(String, std::time::Instant)>,
+    /// 今の接続の通信の記録
+    pub request_log: Option<std::sync::Arc<net::request_log::RequestLog>>,
+    /// 通信の統計と、送信を止めている理由（設定画面に出す）
+    pub net_account: Option<std::sync::Arc<net::limiter::Account>>,
+    /// 設定画面で通信の統計を開いているか
+    pub show_net_stats: bool,
+    /// 分けて送ってよいか確認している長文
+    pub pending_split: Option<PendingSplit>,
+    /// 失敗したあと入力欄に戻した送信（番号・チャンネル・本文）。遅れて届いたと分かったら入力欄から消す
+    restored: Option<(u64, String, String)>,
+    /// プラグインが頼んだ、結果を待っている送信（番号 → チャンネル・本文）
+    plugin_sends: HashMap<u64, (String, String)>,
+    /// 通信の統計を次に描き直す時刻
+    pub net_stats_at: Option<std::time::Instant>,
+    /// 続けすぎると危ない操作の回数
+    pub safety: safety::Safety,
+    /// 横にプロフィールを出す DM の相手と、開いた時刻
+    pub dm_profile_wait: Option<(String, std::time::Instant)>,
     /// サーバーのオーナー・メンバー数など（同梱プラグイン用）
     pub guild_info: HashMap<String, bd_display::GuildInfo>,
     /// JumpToTop の問い合わせ（API の番号, チャンネル）
@@ -1197,6 +1232,19 @@ impl App {
         self.waker.wake_after(d);
     }
 
+    /// 通信の記録（net/request_log.rs）の置き場所
+    pub fn request_log_path(&self) -> std::path::PathBuf {
+        crate::profile::account_dir(self.profile.as_deref()).join(net::request_log::FILE_NAME)
+    }
+
+    /// 通信の記録を開く（まだ書いていない分も書き出してから）
+    pub fn open_request_log(&self) {
+        if let Some(log) = &self.request_log {
+            log.flush();
+        }
+        config::open_file(&self.request_log_path());
+    }
+
     fn connect(&mut self, token: String) {
         self.gateway_ready_seen = false;
         self.guilds_fetched = false;
@@ -1204,7 +1252,8 @@ impl App {
         self.support.reset_check();
         self.voice.set_ctx(self.waker.clone());
         self.apply_voice_settings();
-        let (cmd, ev) = net::spawn(
+        let log = std::sync::Arc::new(net::request_log::RequestLog::new(self.request_log_path()));
+        let (cmd, ev, account) = net::spawn(
             token,
             self.service.clone(),
             net::MyPresence {
@@ -1213,7 +1262,20 @@ impl App {
             },
             self.waker.clone(),
             self.voice.clone(),
+            log.clone(),
         );
+        self.request_log = Some(log);
+        self.net_account = Some(account);
+        // 前の接続に頼んだ分の結果は、もう届かない
+        self.peek_requests.clear();
+        for (_, (channel, content)) in std::mem::take(&mut self.plugin_sends) {
+            let reason = tr!(
+                "接続が切れたため、送れたか確認できませんでした",
+                "The connection was lost, so we couldn't confirm this was sent",
+                "连接已断开，无法确认是否已发送"
+            );
+            self.return_plugin_send(&channel, content, reason.into());
+        }
         self.backend = Some(Backend { cmd, ev });
         // ログイン中は「接続中」を出さない（ホーム画面をそのまま使ってもらう）。切断・エラーはゲートウェイから届く
         self.status.clear();
@@ -1319,12 +1381,38 @@ impl App {
         })
     }
 
+    /// 確認した長文を分けて送る
+    pub fn confirm_split(&mut self) {
+        let Some(split) = self.pending_split.take() else {
+            return;
+        };
+        // 確認の間にチャンネルが変わっていたら送らない（本文は入力欄に残る）
+        if self.sel_channel.as_deref() != Some(split.channel_id.as_str())
+            || self.compose_submissions.contains_key(&split.channel_id)
+        {
+            return;
+        }
+        let input = std::mem::take(&mut self.input);
+        if input == split.typed {
+            self.dispatch_compose(split.channel_id, split.content);
+        } else {
+            // 確認の間に書き換えられた: 確認した内容と違うので、初めからやり直す
+            self.submit_compose(split.channel_id, input);
+        }
+    }
+
+    fn next_send_id(&mut self) -> u64 {
+        self.next_api_id += 1;
+        self.next_api_id
+    }
+
     pub fn submit_compose(&mut self, channel_id: String, content: String) {
         if self.compose_submissions.contains_key(&channel_id) {
             return;
         }
         // 途中だけを出していたら、送ったものが見えるよう最新に戻す
         self.back_to_latest(&channel_id);
+        let typed = content.clone();
         if self.editing.is_none()
             && self.uploads.is_empty()
             && self.plugins.command(&content, &channel_id)
@@ -1347,6 +1435,7 @@ impl App {
                     self.compose_submissions.insert(
                         channel_id,
                         ComposeSubmission {
+                            id: 0,
                             content,
                             reply,
                             editing: None,
@@ -1394,6 +1483,7 @@ impl App {
                     self.compose_submissions.insert(
                         channel_id,
                         ComposeSubmission {
+                            id: 0,
                             content,
                             reply,
                             editing: None,
@@ -1448,6 +1538,30 @@ impl App {
             self.repaint_after(COMPOSE_NOTICE_TTL);
             return;
         }
+        if self.editing.is_none() {
+            let parts = self
+                .plugin_send_extra(&mut content.clone(), self.reply_to.is_some())
+                .before
+                .len()
+                + 1;
+            if parts > 1 {
+                self.input = typed.clone();
+                self.pending_split = Some(PendingSplit {
+                    channel_id,
+                    parts,
+                    typed,
+                    content,
+                });
+                return;
+            }
+        }
+        self.dispatch_compose(channel_id, content);
+    }
+
+    /// 確かめ終わった本文を、返信先・添付と一緒に送る
+    fn dispatch_compose(&mut self, channel_id: String, content: String) {
+        let send_id = self.next_send_id();
+        self.restored = None;
         let editing = self.editing.take();
         let reply = self.reply_to.take();
         let mut uploads = if editing.is_none() || self.plugins.on("late-attachments") {
@@ -1458,6 +1572,7 @@ impl App {
         self.randomize_upload_names(&mut uploads);
         let cmd = if let Some(m) = &editing {
             Cmd::Edit {
+                send_id,
                 channel_id: channel_id.clone(),
                 id: m.id.clone(),
                 content: content.clone(),
@@ -1469,7 +1584,9 @@ impl App {
         } else {
             let mut last = content.clone();
             let extra = self.plugin_send_extra(&mut last, reply.is_some());
+            self.note_risky(safety::RiskyAction::Send, extra.before.len() + 1);
             Cmd::Send {
+                id: send_id,
                 channel_id: channel_id.clone(),
                 content: last,
                 reply_to: reply.as_ref().map(|m| m.id.clone()),
@@ -1487,6 +1604,7 @@ impl App {
         self.compose_submissions.insert(
             channel_id,
             ComposeSubmission {
+                id: send_id,
                 content,
                 reply,
                 editing,
@@ -1513,6 +1631,11 @@ impl App {
             return false;
         }
         let submission = self.compose_submissions.remove(channel_id).unwrap();
+        self.restored = Some((
+            submission.id,
+            channel_id.to_string(),
+            submission.content.clone(),
+        ));
         self.input = submission.content;
         self.reply_to = submission.reply;
         self.editing = submission.editing;
@@ -1586,6 +1709,7 @@ impl App {
                         continue;
                     }
                     self.translator.outgoing.remove(&channel);
+                    let mut translated_parts = 0;
                     if let Some(sub) = self
                         .compose_submissions
                         .get_mut(&channel)
@@ -1618,7 +1742,11 @@ impl App {
                                     &mut last,
                                     sub.reply.is_some(),
                                 );
+                                let parts = extra.before.len() + 1;
+                                self.next_api_id += 1;
+                                sub.id = self.next_api_id;
                                 let cmd = Cmd::Send {
+                                    id: sub.id,
                                     channel_id: channel.clone(),
                                     content: last,
                                     reply_to: sub.reply.as_ref().map(|m| m.id.clone()),
@@ -1630,6 +1758,7 @@ impl App {
                                     extra,
                                 };
                                 sub.content = text;
+                                translated_parts = parts;
                                 if self
                                     .backend
                                     .as_ref()
@@ -1658,6 +1787,9 @@ impl App {
                                 sub.rejected = Some(error);
                             }
                         }
+                    }
+                    if translated_parts > 0 {
+                        self.note_risky(safety::RiskyAction::Send, translated_parts);
                     }
                 }
             }
@@ -1859,6 +1991,7 @@ impl App {
                         .filter(|a| a.message_id == message_id)
                     {
                         a.succeeded = true;
+                        self.read_state.ack_failures.remove(&channel_id);
                         self.read_state.hidden_read_marks.remove(&channel_id);
                         if self
                             .latest_live_message(&channel_id)
@@ -1872,6 +2005,7 @@ impl App {
                 Event::AckFailed {
                     channel_id,
                     message_id,
+                    refused,
                 } => {
                     // より新しい ACK を既に出していれば古い失敗は無視する。
                     if self
@@ -1880,12 +2014,27 @@ impl App {
                         .get(&channel_id)
                         .is_some_and(|a| a.message_id == message_id)
                     {
-                        self.read_state.acked.remove(&channel_id);
                         self.read_state.restore_read_marks(&channel_id);
+                        let failures = self
+                            .read_state
+                            .ack_failures
+                            .entry(channel_id.clone())
+                            .or_default();
+                        *failures += 1;
+                        let failures = *failures;
+                        // 断られた・失敗が続く既読は、同じものを送り直さない。新しいメッセージの分も、しばらく送らない
+                        if refused || failures >= ACK_ATTEMPTS {
+                            self.read_state
+                                .ack_retry_at
+                                .insert(channel_id, std::time::Instant::now() + ACK_REFUSED_DELAY);
+                            continue;
+                        }
+                        self.read_state.acked.remove(&channel_id);
+                        let delay = ACK_RETRY_DELAY * (1 << (failures - 1));
                         self.read_state
                             .ack_retry_at
-                            .insert(channel_id, std::time::Instant::now() + ACK_RETRY_DELAY);
-                        self.repaint_after(ACK_RETRY_DELAY);
+                            .insert(channel_id, std::time::Instant::now() + delay);
+                        self.repaint_after(delay);
                     }
                 }
                 Event::Me(u) => {
@@ -1919,6 +2068,17 @@ impl App {
                     self.message_log.set_owner(&u.id);
                     self.me = Some(u);
                     self.status = self.gateway_status.clone();
+                }
+                Event::AccountWarning(text) => {
+                    self.info_dialog = Some((
+                        tr!(
+                            "Discord から警告が届きました",
+                            "Discord sent a warning",
+                            "收到来自 Discord 的警告"
+                        )
+                        .into(),
+                        text,
+                    ));
                 }
                 Event::AuthFailed => {
                     cache::remove(self.profile.as_deref());
@@ -1991,20 +2151,61 @@ impl App {
                     }
                 }
                 Event::ComposePartial {
+                    id,
                     channel_id,
                     remaining,
                 } => {
                     // 前半は届いているので、戻すのは残りだけにする
-                    if let Some(submission) = self.compose_submissions.get_mut(&channel_id) {
+                    if let Some(submission) = self.submission(&channel_id, id) {
                         submission.content = remaining;
                     }
                 }
-                Event::ComposeRejected { channel_id, reason } => {
-                    if let Some(submission) = self.compose_submissions.get_mut(&channel_id) {
+                Event::ComposeRejected {
+                    id,
+                    channel_id,
+                    reason,
+                } => {
+                    if let Some((channel, content)) = self.plugin_sends.remove(&id) {
+                        self.return_plugin_send(&channel, content, reason);
+                    } else if let Some(submission) = self.submission(&channel_id, id) {
                         submission.rejected = Some(reason);
                     }
                 }
-                Event::ComposeResult { channel_id, result } => {
+                Event::ComposeResult {
+                    id,
+                    channel_id,
+                    result,
+                } => {
+                    if let Some((channel, content)) = self.plugin_sends.remove(&id) {
+                        if result.is_err() {
+                            let reason = tr!(
+                                "届いたか確認できませんでした。チャットを確かめてから送り直してください",
+                                "Couldn't confirm that this was sent. Check the chat before sending it again",
+                                "无法确认是否已送达。请先查看聊天再重新发送"
+                            );
+                            self.return_plugin_send(&channel, content, reason.into());
+                        }
+                        continue;
+                    }
+                    if self.submission(&channel_id, id).is_none() {
+                        // 失敗したと伝えて入力欄に戻したあとで、届いていたと分かった
+                        let restored = self.restored.take_if(|r| r.0 == id && result.is_ok());
+                        if let Some((_, channel, content)) = restored {
+                            if self.sel_channel.as_ref() == Some(&channel) && self.input == content
+                            {
+                                self.input.clear();
+                                self.uploads.clear();
+                                self.reply_to = None;
+                                self.pending_split = None;
+                                self.show_toast(tr!(
+                                    "先ほどのメッセージは届いていました",
+                                    "Your earlier message was delivered",
+                                    "刚才的消息已送达"
+                                ));
+                            }
+                        }
+                        continue;
+                    }
                     if let Err(()) = result {
                         if let Some(submission) = self.compose_submissions.get_mut(&channel_id) {
                             submission.failed = true;
@@ -2961,6 +3162,7 @@ impl App {
         if let Some(g) = self.sel_guild.as_deref() {
             reference["guild_id"] = g.into();
         }
+        self.note_risky(safety::RiskyAction::Send, 1);
         self.api(net::ApiCall::SendMessage {
             channel_id: channel_id.to_string(),
             body: serde_json::json!({
@@ -3032,7 +3234,7 @@ impl App {
             return;
         }
         if self.is_support_request(id) {
-            self.support_result(id, result);
+            self.support_result(result);
             return;
         }
         if self.join_server.request == Some(id) {
@@ -4885,10 +5087,12 @@ impl App {
             // 送る間隔のせいでまだ送っていない既読があれば、離れる前に送る
             self.sync_channel_ack(old, false);
         }
+        self.pending_split = None;
         if self.editing.take().is_some() {
             self.input.clear();
         }
         self.reply_to = None;
+        self.dm_profile_wait = None;
     }
 
     pub fn open_channel(&mut self, id: String) {
@@ -5499,6 +5703,15 @@ impl App {
     }
 
     pub fn join_voice(&mut self, guild_id: Option<String>, channel_id: String, ring: bool) {
+        // つながっていない間に頼まれた参加を、あとで勝手に行わない
+        if self.backend.is_some() && !self.gateway_ok() {
+            self.show_toast(tr!(
+                "Discord に接続してから、もう一度参加してください",
+                "Wait until you're connected to Discord, then join again",
+                "请在连接到 Discord 后再次加入"
+            ));
+            return;
+        }
         self.voice_view.error = None;
         self.voice_status = Some(VoiceStatus::Connecting {
             guild_id: guild_id.clone(),
@@ -5772,30 +5985,35 @@ impl App {
         for action in actions {
             match action {
                 Action::Notify(..) if notified >= MAX_NOTIFY => {}
-                Action::Send(channel_id, content, automatic) => {
+                Action::Send(channel_id, content, plugin) => {
                     if !model::is_snowflake(&channel_id) {
                         continue;
                     }
-                    // 受信やタイマーから送る自動送信は、いま開いているチャンネルにだけ許す。
-                    // どこへでも送れると、悪意のあるプラグインが受け取った DM などを別のチャンネルへ流せる
-                    if automatic && self.sel_channel.as_deref() != Some(channel_id.as_str()) {
-                        self.set_compose_notice(
-                            tr!(
-                            "プラグインの自動送信を止めました（開いていないチャンネルあて）",
-                            "Blocked a plugin's automatic message (to a channel that isn't open)",
-                            "已阻止插件的自动发送（目标频道未打开）"
-                        )
-                            .to_string(),
+                    // つながっていない間の分を溜めて、復帰したときにまとめて送らない
+                    if !self.can_send_now() {
+                        let reason = tr!(
+                            "接続していないため、プラグインの送信を取りやめました",
+                            "Not connected, so the plugin's message wasn't sent",
+                            "未连接，因此未发送插件的消息"
                         );
+                        self.return_plugin_send(&channel_id, content, reason.into());
                         continue;
                     }
                     // 手で送るときと同じく before_send で止められるようにする（HoldYourTongue など）
                     if let Some(reason) = self.plugins.check_send(&content, &channel_id) {
-                        self.set_compose_notice(reason);
+                        self.return_plugin_send(&channel_id, content, reason);
                         continue;
                     }
                     let content = self.plugins.transform("on_send", &content, &channel_id);
+                    self.note_risky(safety::RiskyAction::Send, 1);
+                    if let Some(account) = &self.net_account {
+                        account.stats.plugin_send(&plugin);
+                    }
+                    let id = self.next_send_id();
+                    self.plugin_sends
+                        .insert(id, (channel_id.clone(), content.clone()));
                     self.send(Cmd::Send {
+                        id,
                         channel_id,
                         content,
                         reply_to: None,
@@ -5841,6 +6059,37 @@ impl App {
             }
         }
         self.waker.wake();
+    }
+
+    /// ログインを終えて、通信の窓口があるか
+    /// 結果の番号が合う送信（古い送信やプラグインの送信の結果を、今の送信に当てはめない）
+    fn submission(&mut self, channel_id: &str, id: u64) -> Option<&mut ComposeSubmission> {
+        self.compose_submissions
+            .get_mut(channel_id)
+            .filter(|s| s.id == id)
+    }
+
+    /// 送れなかったプラグインの送信を利用者に返す。入力欄が空なら本文を戻し、使用中なら本文ごと知らせる
+    fn return_plugin_send(&mut self, channel_id: &str, content: String, reason: String) {
+        let free = self.sel_channel.as_deref() == Some(channel_id)
+            && self.input.is_empty()
+            && self.editing.is_none()
+            && !self.compose_submissions.contains_key(channel_id);
+        if free {
+            self.input = content;
+            self.set_compose_notice(reason);
+        } else {
+            let title = tr!(
+                "プラグインのメッセージを送れませんでした",
+                "A plugin's message wasn't sent",
+                "插件的消息未能发送"
+            );
+            self.info_dialog = Some((title.into(), format!("{reason}\n\n{content}")));
+        }
+    }
+
+    fn can_send_now(&self) -> bool {
+        self.backend.is_some() && self.me.is_some()
     }
 
     pub fn set_status(&mut self, st: String) {
@@ -6126,6 +6375,7 @@ mod jump;
 mod pins;
 #[cfg(test)]
 mod regression_tests;
+mod safety;
 mod search;
 mod support;
 mod threads;

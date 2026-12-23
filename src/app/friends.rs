@@ -182,8 +182,18 @@ impl App {
             .as_ref()
             .is_some_and(|b| b.cmd.send(Cmd::Api { id, call }).is_ok())
         {
+            let risky = match &action {
+                FriendAction::Request | FriendAction::AddById(_) => {
+                    Some(safety::RiskyAction::Friend)
+                }
+                FriendAction::OpenDm(_) => Some(safety::RiskyAction::NewDm),
+                _ => None,
+            };
             self.friends.pending.insert(id, action);
             self.friends.error = None;
+            if let Some(risky) = risky {
+                self.note_risky(risky, 1);
+            }
         } else {
             self.friends.error = Some(
                 tr!(

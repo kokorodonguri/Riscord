@@ -33,6 +33,7 @@ const DOWNLOADS: usize = 4;
 const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+const RATE_LIMITED_DELAY: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
 pub enum Img {
@@ -44,7 +45,19 @@ pub enum Img {
 enum Entry {
     Pending(Arc<()>, bool),
     Ready(Arc<RenderImage>),
-    Failed(Instant),
+    /// 次に読み直してよい時刻（None なら読み直さない）と、続けて失敗した回数
+    Failed(Option<Instant>, u32),
+}
+
+/// 次に読み直すまでの時間。消えた画像・期限切れの URL など、断られたものは読み直さない
+fn retry_delay(error: &str, failures: u32) -> Option<Duration> {
+    match error.parse::<u16>() {
+        Ok(408) => {}
+        Ok(429) => return Some(RATE_LIMITED_DELAY * failures.min(6)),
+        Ok(400..=499) => return None,
+        _ => {}
+    }
+    Some(RETRY_DELAY * (1 << (failures - 1).min(6)))
 }
 
 // 同じ URI を捨てて再取得した場合、古い非同期処理は新しい要求を完了できない。
@@ -192,7 +205,7 @@ fn store() -> &'static Store {
 
 fn image_client(read_timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) riscord/0.1")
+        .user_agent(crate::login::USER_AGENT)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(read_timeout)
         .build()
@@ -234,12 +247,13 @@ fn get_variant(uri: &str, preview: bool, priority: bool) -> Img {
     let mut cache = s.cache.lock().unwrap();
     // 読み込み済み・読み込み中なら印を付けて返すだけ（文字列の確保も並べ替えもしない）
     cache.touch(key);
+    let mut failures = 0;
     match cache.get(key) {
         Some(Entry::Ready(i)) => return Img::Ready(i.clone()),
         Some(Entry::Pending(_, was_priority)) if !priority || *was_priority => return Img::Pending,
         Some(Entry::Pending(_, _)) => {}
-        Some(Entry::Failed(at)) if at.elapsed() < RETRY_DELAY => return Img::Failed,
-        Some(Entry::Failed(_)) => {}
+        Some(Entry::Failed(at, _)) if at.is_none_or(|t| t > Instant::now()) => return Img::Failed,
+        Some(Entry::Failed(_, n)) => failures = *n,
         None => {}
     }
     let key = key.to_string();
@@ -320,8 +334,15 @@ fn get_variant(uri: &str, preview: bool, priority: bool) -> Img {
             }
             Err(e) => {
                 eprintln!("画像の読み込み失敗 {uri}: {e}");
-                cache.insert(key, Entry::Failed(Instant::now()));
-                s.waker.lock().unwrap().wake_after(RETRY_DELAY);
+                let failures = failures.saturating_add(1);
+                let delay = retry_delay(&e, failures);
+                cache.insert(
+                    key,
+                    Entry::Failed(delay.map(|d| Instant::now() + d), failures),
+                );
+                if let Some(delay) = delay {
+                    s.waker.lock().unwrap().wake_after(delay);
+                }
             }
         }
         drop(cache);
@@ -336,7 +357,7 @@ pub fn peek(uri: &str) -> Img {
     match store().cache.lock().unwrap().get(uri) {
         Some(Entry::Ready(i)) => Img::Ready(i.clone()),
         Some(Entry::Pending(_, _)) => Img::Pending,
-        Some(Entry::Failed(_)) => Img::Failed,
+        Some(Entry::Failed(..)) => Img::Failed,
         None => Img::Pending,
     }
 }
@@ -862,9 +883,7 @@ mod cache_tests {
         assert!(size > 0);
         assert!(c.insert("k0".into(), Entry::Ready(img.clone())).is_none());
         assert_eq!(c.bytes, size);
-        assert!(c
-            .insert("k0".into(), Entry::Failed(Instant::now()))
-            .is_some());
+        assert!(c.insert("k0".into(), Entry::Failed(None, 1)).is_some());
         assert_eq!(c.bytes, 0);
         c.insert("k2".into(), Entry::Ready(img));
         assert!(c.remove("k2").is_some());
@@ -992,7 +1011,17 @@ mod request_tests {
         cache.insert("image", Entry::Pending(new.clone(), false));
         assert!(!is_current_request(cache.get("image"), &old));
         assert!(is_current_request(cache.get("image"), &new));
-        cache.insert("image", Entry::Failed(Instant::now()));
+        cache.insert("image", Entry::Failed(None, 1));
         assert!(!is_current_request(cache.get("image"), &new));
+    }
+
+    #[test]
+    fn images_that_are_gone_are_not_fetched_again() {
+        assert_eq!(retry_delay("404", 1), None);
+        assert_eq!(retry_delay("403", 1), None);
+        assert_eq!(retry_delay("timeout", 1), Some(RETRY_DELAY));
+        assert_eq!(retry_delay("503", 3), Some(RETRY_DELAY * 4));
+        assert!(retry_delay("503", 100).unwrap() <= Duration::from_secs(32 * 60));
+        assert!(retry_delay("429", 1).unwrap() >= Duration::from_secs(600));
     }
 }

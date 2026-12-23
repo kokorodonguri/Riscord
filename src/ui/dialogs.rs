@@ -469,6 +469,74 @@ impl Root {
         Some(modal("delete_modal", content, close, 170).into_any_element())
     }
 
+    /// 長文を何通かに分けて送る前の確認
+    pub fn split_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let n = self.app.pending_split.as_ref()?.parts;
+        let w = (self.app.screen_w - 56.0).clamp(0.0, 440.0);
+        let content = card(SIDEBAR(), BORDER(), 8.0)
+            .part(Part::DialogBox)
+            .p(z(20.0))
+            .w(z(w))
+            .flex()
+            .flex_col()
+            .child(medium(
+                tr!(
+                    "{n} 通に分けて送信しますか？",
+                    "Send as {n} messages?",
+                    "分成 {n} 条发送吗？",
+                ),
+                20.0,
+                WHITE(),
+            ))
+            .child(
+                text(
+                    tr!(
+                        "本文が 1 通の上限を超えています。続けて何通も送ると、Discord にスパムと判断されることがあります。",
+                        "This is longer than one message allows. Sending many messages in a row can be treated as spam by Discord.",
+                        "正文超过了单条消息的上限。连续发送多条消息可能会被 Discord 视为垃圾信息。"
+                    ),
+                    15.0,
+                    TEXT(),
+                )
+                .mt(z(8.0)),
+            )
+            .child(
+                div()
+                    .mt(z(20.0))
+                    .flex()
+                    .justify_end()
+                    .gap(z(8.0))
+                    .child(
+                        text_button("split_cancel", tr!("キャンセル", "Cancel", "取消"))
+                            .min_w(z(96.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app.pending_split = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        fill_button(
+                            "split_ok",
+                            tr!("分けて送信", "Send", "分开发送"),
+                            BLURPLE(),
+                            Color32::WHITE,
+                            true,
+                        )
+                        .min_w(z(96.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.app.confirm_split();
+                            sync(&this.inp.compose, &this.app.input, window, cx);
+                            cx.notify();
+                        })),
+                    ),
+            );
+        let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.app.pending_split = None;
+            cx.notify();
+        });
+        Some(modal("split_modal", content, close, 170).into_any_element())
+    }
+
     /// サーバーから脱退する前の確認
     pub fn leave_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let gid = self.app.confirm_leave.clone()?;

@@ -271,6 +271,7 @@ pub fn spawn(waker: Waker) -> (UnboundedSender<Cmd>, Receiver<Event>) {
                     });
                 }
                 Cmd::Send {
+                    id: send_id,
                     channel_id,
                     content,
                     ..
@@ -282,11 +283,13 @@ pub fn spawn(waker: Waker) -> (UnboundedSender<Cmd>, Receiver<Event>) {
                         .or_default()
                         .push(m.clone());
                     send(Event::ComposeResult {
+                        id: send_id,
                         channel_id,
                         result: Ok(Some(m)),
                     });
                 }
                 Cmd::Edit {
+                    send_id,
                     channel_id,
                     id,
                     content,
@@ -302,7 +305,11 @@ pub fn spawn(waker: Waker) -> (UnboundedSender<Cmd>, Receiver<Event>) {
                         })
                         .ok_or(())
                         .map(Some);
-                    send(Event::ComposeResult { channel_id, result });
+                    send(Event::ComposeResult {
+                        id: send_id,
+                        channel_id,
+                        result,
+                    });
                 }
                 Cmd::Delete { channel_id, id } => {
                     if let Some(list) = messages.get_mut(&channel_id) {
@@ -334,6 +341,7 @@ mod tests {
         load("900");
         while !matches!(receive(), Event::Messages(_, _)) {}
         tx.send(Cmd::Send {
+            id: 1,
             channel_id: "900".into(),
             content: "first".into(),
             reply_to: None,
@@ -351,6 +359,7 @@ mod tests {
             }
         };
         tx.send(Cmd::Edit {
+            send_id: 2,
             channel_id: "900".into(),
             id: id.clone(),
             content: "edited".into(),
@@ -395,6 +404,7 @@ mod tests {
             }
         }
         tx.send(Cmd::Send {
+            id: 1,
             channel_id: "new".into(),
             content: "before load".into(),
             reply_to: None,

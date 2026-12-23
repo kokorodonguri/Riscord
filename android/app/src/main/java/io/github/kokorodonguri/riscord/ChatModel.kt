@@ -87,6 +87,11 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
     private var resumePersistentOnForeground = false
     private var gatewayPaused = false
     private var lastHomeRefresh = 0L
+    private var homeRefreshJob:Job? = null
+    private var channelRefreshJob:Job? = null
+    /** ゲートウェイが切れているか。切れている間に履歴を読んだか */
+    private var gatewayDown = false
+    private var loadedWhileDown = false
     private var homeRefreshVersion = 0L
     init {
         state.update { it.copy(status=settings.getString("status","online") ?: "online") }
@@ -115,9 +120,10 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
             }
         }
     }
-    private fun task(block: suspend () -> Unit) {
+    private fun task(block: suspend () -> Unit) {launchTask(block)}
+    private fun launchTask(block: suspend () -> Unit):Job {
         val session=handle
-        sessionScope.launch {
+        return sessionScope.launch {
         try { block() } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (session!=handle) return@launch
@@ -321,20 +327,38 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
             "LOGIN_SCANNED" -> state.update { it.copy(connection = d.optString("name").let {tr("$it の承認待ち","Waiting for $it to approve","等待 $it 批准")}) }
             "ERROR" -> state.update { it.copy(error = d.optString("message"), loginBusy = false) }
             "AUTH_EXPIRED" -> if (state.value.me != null) expire(null)
-            "CONNECTION" -> state.update { it.copy(connection = d.optString("status")) }
+            "CONNECTION" -> {gatewayDown=true;state.update { it.copy(connection = d.optString("status")) }}
             "READY" -> {
+                gatewayDown=false;loadedWhileDown=false
                 subscribeTyping()
                 val entries=d.optJSONArray("guild_settings")?.objects().orEmpty()
                 state.update { it.copy(guildSettings=entries.associateBy { e -> e.nonNull("guild_id") ?: "" }) }
                 // 接続直後は connect() で取得したばかりなので取り直さない
                 if (System.currentTimeMillis() - lastHomeRefresh > 10_000) resync()
             }
-            "RESUMED", "RESYNC" -> {subscribeTyping();resync()}
+            // 再開できたときは、切れていた間のイベントを Discord が送り直すので取り直さない
+            // ただし、切れている間に失敗した読み込みはやり直す。切れている間に読んだ履歴は、
+            // 送り直されたイベントでリアクションなどを二重に数えるので読み直す
+            "RESUMED" -> {
+                val reload=loadedWhileDown
+                gatewayDown=false;loadedWhileDown=false
+                subscribeTyping()
+                retryHome();retryChannels();retryMessages()
+                if(reload && !state.value.loading) state.value.channel?.let {loadLatestMessages(it.getString("id"))}
+            }
+            "RESYNC" -> {subscribeTyping();resync()}
             "USER_GUILD_SETTINGS_UPDATE" -> state.update { it.copy(guildSettings=it.guildSettings+((d.nonNull("guild_id") ?: "") to d)) }
             "CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE" -> {
                 val guildId=d.nonNull("guild_id")
-                if (guildId == null) task { refreshHome() }
-                else state.value.guild?.takeIf { it.optString("id")==guildId }?.let(::refreshChannels)
+                // まとめて変わることがあるので、少し待って 1 回だけ取り直す
+                if (guildId == null) {
+                    if(homeRefreshJob?.isActive!=true) homeRefreshJob=launchTask {delay(LIST_REFRESH_DELAY);refreshHome()}
+                } else if(state.value.guild?.optString("id")==guildId && channelRefreshJob?.isActive!=true) {
+                    channelRefreshJob=launchTask {
+                        delay(LIST_REFRESH_DELAY)
+                        state.value.guild?.takeIf {it.optString("id")==guildId}?.let(::refreshChannels)
+                    }
+                }
             }
             "MESSAGE_CREATE" -> {
                 val channelId=d.optString("channel_id")
@@ -348,6 +372,7 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
                     refreshTyping()
                 }
                 notifyMessage(d)
+                confirmSent(d)
                 if (channelId == state.value.channel?.optString("id")) {
                     messageArrivalVersion++
                     state.update { old -> if(old.hasNewer && old.messages.none { it.optString("id")==d.optString("id") }) old else old.copy(messages = upsertMessage(old.messages, d)) }
@@ -510,6 +535,7 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
         val arrivalAtStart = messageArrivalVersion
         val list = (rest("/channels/$id/messages?limit=50" + (before?.let { "&before=$it" } ?: after?.let { "&after=$it" } ?: "")) as JSONArray).objects()
         currentCoroutineContext().ensureActive()
+        if(gatewayDown) loadedWhileDown=true
         if (state.value.channel?.optString("id") == id) state.update { old ->
             val page = mergeHistoryWindow(old.messages, list, before != null, after != null,
                 old.hasMore, old.hasNewer, arrivalAtStart != messageArrivalVersion, MESSAGE_LIMIT, 50) { it.optString("id") }
@@ -566,14 +592,34 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
         s.channel?.optString("id")?.let {id->s.attachments[id]?.let {upload(it.uri);return}}
         sendText()
     }
+    /** 結果をまだ確かめていない送信（中身と nonce）。同じものを送り直すときは nonce も同じにして、二重に投稿されないようにする */
+    private var unconfirmedSend: Pair<List<String?>,Long>? = null
+    private fun nonceFor(key:List<String?>):Long {
+        val now=System.currentTimeMillis()
+        val nonce=unconfirmedSend?.takeIf {it.first==key && now-it.second<120_000}?.second ?: now
+        unconfirmedSend=key to nonce
+        return nonce
+    }
+    /** 失敗したと伝えた送信が実は届いていたら、入力欄に残した分を消す（もう一度送ると二重になるため） */
+    private fun confirmSent(message:JSONObject) {
+        val (key,nonce)=unconfirmedSend ?: return
+        if(state.value.sending || message.optString("nonce")!=nonce.toString()) return
+        unconfirmedSend=null
+        val channel=key[0] ?: return
+        state.update {old->old.copy(
+            drafts=if(old.drafts[channel]==key[1]) old.drafts+(channel to "") else old.drafts,
+            attachments=if(key[3]!=null && old.attachments[channel]?.uri?.toString()==key[3]) old.attachments-channel else old.attachments)}
+    }
     private fun sendText() = sendingTask {
         val s=state.value; val id=s.channel?.optString("id") ?: return@sendingTask
         val session=handle;val owner=s.me?.optString("id")
         val text=s.drafts[id].orEmpty(); if(text.isBlank() || s.sending) return@sendingTask
         state.update { it.copy(sending = true) }
-        val body=JSONObject().put("content",text).put("nonce",System.currentTimeMillis().toString()).put("enforce_nonce",true)
+        val nonce=nonceFor(listOf(id,text,s.reply?.optString("id"),null))
+        val body=JSONObject().put("content",text).put("nonce",nonce.toString()).put("enforce_nonce",true)
         s.reply?.let { body.put("message_reference", JSONObject().put("message_id",it.getString("id")).put("channel_id",id)) }
         val message=rest("/channels/$id/messages","POST",body) as JSONObject
+        unconfirmedSend=null
         if(session!=handle || state.value.me?.optString("id")!=owner) return@sendingTask
         state.update { old -> old.copy(sending=false, drafts=if(old.drafts[id]==text) old.drafts+(id to "") else old.drafts,
             reply=if(old.channel?.optString("id")==id && old.reply?.optString("id")==s.reply?.optString("id")) null else old.reply,
@@ -616,6 +662,7 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
         if(snapshot.sending) return@sendingTask
         state.update { it.copy(sending=true) }
         val content=snapshot.drafts[channel].orEmpty()
+        val nonce=nonceFor(listOf(channel,content,snapshot.reply?.optString("id"),uri.toString()))
         val resolver=getApplication<Application>().contentResolver
         val message=withContext(Dispatchers.IO) {
             val filename=snapshot.attachments[channel]?.name ?: resolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { cursor ->
@@ -624,10 +671,12 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
             val descriptor=resolver.openFileDescriptor(uri,"r") ?: error("ファイルを開けませんでした")
             descriptor.use {
                 val request=JSONObject().put("op","upload").put("channel",channel).put("filename",filename).put("fd",it.fd).put("content",content)
+                    .put("nonce",nonce.toString())
                 snapshot.reply?.optString("id")?.takeIf {id->id.isNotEmpty()}?.let {id->request.put("reply_to",id)}
                 NativeBridge.request(session,request) as JSONObject
             }
         }
+        unconfirmedSend=null
         if(session!=handle || state.value.me?.optString("id")!=owner) return@sendingTask
         state.update { old -> old.copy(sending=false,attachments=if(old.attachments[channel]?.uri==uri) old.attachments-channel else old.attachments,drafts=if(old.drafts[channel]==content) old.drafts+(channel to "") else old.drafts,
             reply=if(old.channel?.optString("id")==channel && old.reply?.optString("id")==snapshot.reply?.optString("id")) null else old.reply,
@@ -862,6 +911,8 @@ class ChatModel(app: Application, restoreSession:Boolean=true,
 /** メッセージを覚えておくチャンネルの数と、1 チャンネルあたりのメッセージ数（巡回しても使うメモリが増え続けないように） */
 internal const val MESSAGE_CACHE_CHANNELS=20
 internal const val MESSAGE_CACHE_PER_CHANNEL=100
+/** 一覧の変更が続いたときに、まとめて 1 回で取り直すための待ち時間 */
+private const val LIST_REFRESH_DELAY=2_000L
 /** 開いているチャンネルで覚えておくメッセージの上限。新しいメッセージが届き続けても増え続けないように */
 internal const val MESSAGE_LIMIT=500
 

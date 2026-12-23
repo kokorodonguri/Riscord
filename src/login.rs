@@ -27,7 +27,12 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const API: &str = "https://discord.com/api/v9";
 const REMOTE_AUTH: &str = "wss://remote-auth-gateway.discord.gg/?v=2";
-pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) riscord/0.1";
+/// 自分がどのクライアントかを正直に名乗る（ブラウザーや公式クライアントのふりはしない）
+pub const USER_AGENT: &str = concat!(
+    "Riscord/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/kokorodonguri/riscord)"
+);
 
 pub enum LoginEvent {
     /// QR コードにする URL（https://discord.com/ra/…）
@@ -430,6 +435,13 @@ pub fn mfa(
 
 /// JSON を送り、成功なら応答を返す。失敗なら利用者向けの理由
 async fn post(url: &str, body: &Value) -> std::result::Result<Value, String> {
+    /// 429 の Retry-After が明ける時刻。それまではボタンを押されても送らない
+    static BLOCKED_UNTIL: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+    let blocked = || BLOCKED_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if blocked().is_some_and(|t| t > std::time::Instant::now()) {
+        return Err(login_error_text(429, &Value::Null));
+    }
     let r = http().post(url).json(body).send().await.map_err(|e| {
         eprintln!("ログイン通信失敗: {}", reqwest_summary(&e));
         tr!(
@@ -440,9 +452,21 @@ async fn post(url: &str, body: &Value) -> std::result::Result<Value, String> {
         .to_string()
     })?;
     let status = r.status().as_u16();
+    let header = r
+        .headers()
+        .get("retry-after")
+        .and_then(|h| h.to_str().ok()?.trim().parse::<f64>().ok());
     let v: Value = r.json().await.unwrap_or_default();
     if (200..300).contains(&status) {
         return Ok(v);
+    }
+    if status == 429 {
+        let secs = header
+            .unwrap_or(0.0)
+            .max(v["retry_after"].as_f64().unwrap_or(0.0));
+        // 読めない・0 のときは 60 秒
+        let secs = if secs > 0.0 { secs.min(86_400.0) } else { 60.0 };
+        *blocked() = Some(std::time::Instant::now() + Duration::from_secs_f64(secs));
     }
     // 本文には CAPTCHA のトークンやチケットが入るので、ログには状態と code だけ出す
     eprintln!(

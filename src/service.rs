@@ -155,6 +155,16 @@ fn interned_media() -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// テストのスレッドだけ、Discord の代わりにつなぐ手元のサーバー（REST・ゲートウェイ）
+    pub static MOCK: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn mock() -> Option<(String, String)> {
+    MOCK.with(|m| m.borrow().clone())
+}
+
 impl Service {
     pub fn is_fluxer(&self) -> bool {
         matches!(self, Service::Fluxer(_))
@@ -171,6 +181,8 @@ impl Service {
     /// REST の土台（末尾の / なし）
     pub fn api_base(&self) -> String {
         match self {
+            #[cfg(test)]
+            Service::Discord if mock().is_some() => mock().unwrap().0,
             Service::Discord => DISCORD_API.to_string(),
             Service::Fluxer(e) => format!("{}/v1", e.api.trim_end_matches('/')),
         }
@@ -180,6 +192,8 @@ impl Service {
     /// Fluxer の圧縮は zstd-stream だけなので、まずは圧縮なしでつなぐ
     pub fn gateway_url(&self) -> String {
         match self {
+            #[cfg(test)]
+            Service::Discord if mock().is_some() => mock().unwrap().1,
             Service::Discord => DISCORD_GATEWAY.to_string(),
             Service::Fluxer(e) => format!("{}/?v=1&encoding=json", e.gateway.trim_end_matches('/')),
         }

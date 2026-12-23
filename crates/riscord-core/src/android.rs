@@ -162,7 +162,7 @@ pub extern "system" fn Java_io_github_kokorodonguri_riscord_NativeBridge_call(
                 #[cfg(unix)]
                 "upload" => {
                     let file=upload_file.ok_or_else(||anyhow::anyhow!("ファイルを開けませんでした"))?;
-                    client.upload(v["channel"].as_str().unwrap_or_default(),v["filename"].as_str().unwrap_or("attachment"),file,v["content"].as_str().unwrap_or_default(),v["reply_to"].as_str()).await
+                    client.upload(v["channel"].as_str().unwrap_or_default(),v["filename"].as_str().unwrap_or("attachment"),file,v["content"].as_str().unwrap_or_default(),v["reply_to"].as_str(),v["nonce"].as_str()).await
                 },
                 "rest" => client.request(v["method"].as_str().unwrap_or("GET").parse()?,v["path"].as_str().unwrap_or_default(),v.get("body").cloned()).await,
                 _ => anyhow::bail!("不明な操作"),

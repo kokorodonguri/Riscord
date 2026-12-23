@@ -95,10 +95,10 @@ const MAX_NAME_BYTES: usize = 256;
 /// メッセージの操作（全プラグイン合計）と、ボイスパネルの行の上限
 const MAX_MESSAGE_ACTIONS: usize = 40;
 const MAX_VOICE_LINES: usize = 8;
-/// 全プラグインからの自動送信を合算し、連鎖送信を検出したら停止する。
-const MAX_PLUGIN_SENDS_PER_MINUTE: usize = 5;
-/// ユーザーの操作（コマンド・メッセージの操作・設定ページ）1 回につき、自動送信に数えない送信の数
-const MAX_USER_SENDS_PER_ACTION: usize = 3;
+/// ユーザーの操作（コマンド・メッセージの操作・設定ページ）1 回につき送れる数
+const MAX_SENDS_PER_ACTION: usize = 1;
+/// 許していない自動の操作（受信やタイマーからの送信など）を 1 分にこの回数試したら、そのプラグインを止める
+const MAX_BLOCKED_PER_MINUTE: usize = 5;
 /// 外に影響する操作（URL を開く・読み上げ・状態の変更・コピー）の上限（全プラグイン合計で1分間）。超えた分は捨てる
 const MAX_PLUGIN_EFFECTS_PER_MINUTE: usize = 20;
 /// 通知・情報ダイアログの上限（全プラグイン合計で1分間）。超えた分は捨てる
@@ -201,6 +201,37 @@ pub struct Manifest {
     /// BetterDiscord のプラグインを Riscord 向けに作り直したもの
     #[serde(default)]
     pub bd: bool,
+    /// Discord への通信が起きる操作のうち、使うもの。書いていない操作は断る
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+}
+/// Discord への通信が起きる操作の権限
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    /// send_message
+    Send,
+    /// set_status
+    Status,
+    /// open_channel（開いたチャンネルの履歴を読み込む）
+    Navigate,
+}
+impl Permission {
+    /// plugin.toml に書く名前
+    fn key(self) -> &'static str {
+        match self {
+            Permission::Send => "send",
+            Permission::Status => "status",
+            Permission::Navigate => "navigate",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Permission::Send => tr!("メッセージの送信", "Send messages", "发送消息"),
+            Permission::Status => tr!("状態の変更", "Change status", "更改状态"),
+            Permission::Navigate => tr!("チャンネルの移動", "Open channels", "打开频道"),
+        }
+    }
 }
 impl Manifest {
     /// 表示言語に合わせた説明
@@ -225,8 +256,8 @@ const LIB: &str = include_str!("../plugins/_lib.lua");
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    /// （チャンネル, 本文, 自動送信か）。自動送信（受信・タイマーなどから）は開いているチャンネルにしか送れない
-    Send(String, String, bool),
+    /// （チャンネル, 本文, プラグイン ID）。ユーザーの操作の中でだけ積まれる
+    Send(String, String, String),
     /// デスクトップ通知（タイトル, 本文）
     Notify(String, String),
     /// クリップボードへ文字列を書く
@@ -276,8 +307,40 @@ struct Runtime {
     timers: Rc<RefCell<Vec<Timer>>>,
     /// ユーザーの操作を処理している間だけ true。open_url はこの間だけ使える
     user: Rc<Cell<bool>>,
-    /// 送信待ちのうち、ユーザーの操作で積まれたので自動送信に数えない数
-    user_sends: Cell<usize>,
+    /// 今のユーザーの操作で送った数
+    sends: Rc<Cell<usize>>,
+    /// 許していない自動の操作を試した時刻（直近 1 分）
+    blocked: Rc<RefCell<std::collections::VecDeque<Instant>>>,
+}
+/// 通信が起きる操作を許すか。権限がなければエラー、ユーザーの操作の外なら断って数える
+#[derive(Clone)]
+struct Gate {
+    permissions: Vec<Permission>,
+    user: Rc<Cell<bool>>,
+    blocked: Rc<RefCell<std::collections::VecDeque<Instant>>>,
+}
+impl Gate {
+    fn allow(&self, needs: Permission) -> mlua::Result<bool> {
+        if !self.permissions.contains(&needs) {
+            let key = needs.key();
+            return Err(mlua::Error::runtime(tr!(
+                "この操作の権限がありません（plugin.toml に permissions = [\"{key}\"] が必要です）",
+                "Missing permission (plugin.toml needs permissions = [\"{key}\"])",
+                "缺少此操作的权限（plugin.toml 需要 permissions = [\"{key}\"]）",
+            )));
+        }
+        if !self.user.get() {
+            self.block();
+        }
+        Ok(self.user.get())
+    }
+    fn block(&self) {
+        let mut b = self.blocked.borrow_mut();
+        if b.len() >= MAX_BLOCKED_PER_MINUTE {
+            b.pop_front();
+        }
+        b.push_back(Instant::now());
+    }
 }
 pub struct Plugin {
     pub manifest: Manifest,
@@ -312,7 +375,6 @@ pub struct Plugins {
     stopped: Vec<String>,
     /// message_actions() の結果（revision ごと）。ツールバーは毎フレーム描くので Lua を毎回呼ばない
     actions_cache: Option<(u64, Vec<MessageAction>)>,
-    recent_sends: std::collections::VecDeque<Instant>,
     /// 外へ影響する操作（URL・読み上げ・状態・コピー）を行った時刻（直近1分）
     recent_effects: std::collections::VecDeque<Instant>,
     /// 通知・情報ダイアログを出した時刻（直近1分）
@@ -433,7 +495,14 @@ impl Runtime {
         let user = Rc::new(Cell::new(false));
         let api = lua.create_table()?;
         let q = queue.clone();
-        let sender_user = user.clone();
+        let blocked: Rc<RefCell<std::collections::VecDeque<Instant>>> = Default::default();
+        let sends = Rc::new(Cell::new(0));
+        let gate = Gate {
+            permissions: manifest.permissions.clone(),
+            user: user.clone(),
+            blocked: blocked.clone(),
+        };
+        let (send_gate, sent, sender) = (gate.clone(), sends.clone(), manifest.id.clone());
         api.set(
             "send_message",
             lua.create_function(move |_, (channel, content): (String, String)| {
@@ -449,9 +518,18 @@ impl Runtime {
                         "发送内容无效，或发送队列已满"
                     )));
                 }
+                // 受信・タイマーなどからの自動送信と、1 回の操作で何通も送ることは断る
+                if !send_gate.allow(Permission::Send)? {
+                    return Ok(false);
+                }
+                if sent.get() >= MAX_SENDS_PER_ACTION {
+                    send_gate.block();
+                    return Ok(false);
+                }
+                sent.set(sent.get() + 1);
                 q.borrow_mut()
-                    .push(Action::Send(channel, content, !sender_user.get()));
-                Ok(())
+                    .push(Action::Send(channel, content, sender.clone()));
+                Ok(true)
             })?,
         )?;
         let ts = Rc::downgrade(&timers);
@@ -521,6 +599,7 @@ impl Runtime {
         ] {
             let q = queue.clone();
             let user = user.clone();
+            let gate = gate.clone();
             api.set(
                 name,
                 lua.create_function(move |_, (a, b): (String, Option<String>)| {
@@ -533,6 +612,16 @@ impl Runtime {
                             "The content is too long, or too many actions are queued",
                             "内容过长，或待处理操作已达上限"
                         )));
+                    }
+                    let needs = match name {
+                        "set_status" => Some(Permission::Status),
+                        "open_channel" => Some(Permission::Navigate),
+                        _ => None,
+                    };
+                    if let Some(needs) = needs {
+                        if !gate.allow(needs)? {
+                            return Ok(false);
+                        }
                     }
                     let action = match (name, make) {
                         ("notify", _) => Action::Notify(a, b.unwrap_or_default()),
@@ -577,7 +666,7 @@ impl Runtime {
                         _ => Action::Speak(a),
                     };
                     q.borrow_mut().push(action);
-                    Ok(())
+                    Ok(true)
                 })?,
             )?;
         }
@@ -641,28 +730,25 @@ impl Runtime {
             queue,
             timers,
             user,
-            user_sends: Cell::new(0),
+            sends,
+            blocked,
         };
         runtime.call_with_deadline("start", (), START_DEADLINE)?;
         Ok(runtime)
     }
-    /// ユーザーの操作として f を呼ぶ。その間に積まれた送信は MAX_USER_SENDS_PER_ACTION 件まで自動送信に数えない
+    /// ユーザーの操作として f を呼ぶ。送信などの通信が起きる操作は、この間だけ許す
     fn as_user<R>(&self, f: impl FnOnce() -> R) -> R {
-        let sends = || {
-            self.queue
-                .borrow()
-                .iter()
-                .filter(|a| matches!(a, Action::Send(..)))
-                .count()
-        };
-        let before = sends();
+        self.sends.set(0);
         self.user.set(true);
         let result = f();
         self.user.set(false);
-        let added = sends().saturating_sub(before);
-        self.user_sends
-            .set(self.user_sends.get() + added.min(MAX_USER_SENDS_PER_ACTION));
         result
+    }
+    /// 許していない自動の操作を繰り返しているか
+    fn misbehaving(&self) -> bool {
+        let mut b = self.blocked.borrow_mut();
+        b.retain(|t| t.elapsed() < Duration::from_secs(60));
+        b.len() >= MAX_BLOCKED_PER_MINUTE
     }
     fn reset_budget(&self) {
         // 失敗するのはメモリ上限に当たったときだけ。そのときは続く呼び出しが失敗して止まる
@@ -1088,7 +1174,6 @@ impl Plugins {
         }
         self.stopped_actions.clear();
         self.actions_cache = None;
-        self.recent_sends.clear();
         self.recent_effects.clear();
         self.recent_notices.clear();
     }
@@ -1453,11 +1538,7 @@ impl Plugins {
         let mut actions = Vec::new();
         let mut next: Option<Duration> = None;
         let now = Instant::now();
-        for recent in [
-            &mut self.recent_sends,
-            &mut self.recent_effects,
-            &mut self.recent_notices,
-        ] {
+        for recent in [&mut self.recent_effects, &mut self.recent_notices] {
             while recent
                 .front()
                 .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
@@ -1465,16 +1546,8 @@ impl Plugins {
                 recent.pop_front();
             }
         }
-        // 止めたときの stop() で積まれた操作。止めたプラグインは止め直せないので、送信が上限を超えた分は捨てる
-        for action in std::mem::take(&mut self.stopped_actions) {
-            if matches!(action, Action::Send(..)) {
-                if self.recent_sends.len() >= MAX_PLUGIN_SENDS_PER_MINUTE {
-                    continue;
-                }
-                self.recent_sends.push_back(now);
-            }
-            actions.push(action);
-        }
+        // 止めたときの stop() で積まれた操作（通信が起きるものは積まれない）
+        actions.append(&mut self.stopped_actions);
         let mut display_changed = false;
         for (id, e) in self.option_errors.take() {
             if let Some(p) = self
@@ -1489,6 +1562,18 @@ impl Plugins {
         }
         for p in &mut self.entries {
             let Some(r) = &p.runtime else { continue };
+            if r.misbehaving() {
+                p.fail(
+                    tr!(
+                        "自動での送信や状態の変更を繰り返したため停止しました。これらはコマンドなど、ユーザーの操作の中でだけ使えます",
+                        "Stopped for repeatedly trying to send messages or change your status automatically. These only work inside user actions such as commands",
+                        "因反复尝试自动发送消息或更改状态而已停止。这些操作只能在命令等用户操作中使用"
+                    )
+                    .to_string(),
+                );
+                display_changed = true;
+                continue;
+            }
             let now = Instant::now();
             let mut due = Vec::new();
             {
@@ -1563,24 +1648,6 @@ impl Plugins {
                         .insert(p.manifest.id.clone(), after);
                 }
                 let queued: Vec<_> = r.queue.borrow_mut().drain(..).collect();
-                // ユーザーの操作で積まれた送信は数えない
-                let sends = queued
-                    .iter()
-                    .filter(|a| matches!(a, Action::Send(..)))
-                    .count()
-                    .saturating_sub(r.user_sends.replace(0));
-                if self.recent_sends.len() + sends > MAX_PLUGIN_SENDS_PER_MINUTE {
-                    p.fail(
-                        tr!(
-                        "プラグインの送信回数が上限を超えました（全プラグイン合計で1分間に5件）",
-                        "Plugin send limit exceeded (5 messages per minute across all plugins)",
-                        "插件发送次数超过限制（所有插件每分钟合计5条）"
-                    )
-                        .to_string(),
-                    );
-                    continue;
-                }
-                self.recent_sends.extend(std::iter::repeat_n(now, sends));
                 actions.extend(queued);
                 for timer in r.timers.borrow().iter() {
                     let delay = timer.at.saturating_duration_since(Instant::now());
@@ -1732,14 +1799,16 @@ mod tests {
             description_en: String::new(),
             description_zh: String::new(),
             bd: false,
+            permissions: vec![Permission::Send, Permission::Status, Permission::Navigate],
         };
         (Runtime::new(&m, &dir, &dir).unwrap(), dir)
     }
     #[test]
     fn restricted_lua_and_command_queue() {
-        let (r, dir) = runtime("assert(io == nil and os == nil and package == nil and require == nil and pcall == nil); return {start=function() riscord.send_message('123', 'hello') end}");
+        let (r, dir) = runtime("assert(io == nil and os == nil and package == nil and require == nil and pcall == nil); return {commands={go=function() riscord.send_message('123', 'hello') end}}");
+        r.as_user(|| r.lua.load("__plugin.commands.go()").exec().unwrap());
         assert!(
-            matches!(&r.queue.borrow()[0], Action::Send(c, s, _) if c == "123" && s == "hello")
+            matches!(&r.queue.borrow()[0], Action::Send(c, s, p) if c == "123" && s == "hello" && p == "test")
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1823,6 +1892,7 @@ mod tests {
                 description_en: String::new(),
                 description_zh: String::new(),
                 bd: false,
+                permissions: vec![Permission::Send, Permission::Status, Permission::Navigate],
             };
             plugins.entries.push(Plugin { manifest, error: None, runtime: None, path: PathBuf::new(), failed: false, waker: Default::default(), bundled_source: Some("local count = 0; return {start=function() count=count+1 end, page=function() return count end}") });
         }
@@ -1857,6 +1927,7 @@ mod tests {
                 description_en: String::new(),
                 description_zh: String::new(),
                 bd: false,
+                permissions: vec![Permission::Send, Permission::Status, Permission::Navigate],
             };
             plugins.entries.push(Plugin {
                 manifest,
@@ -1886,6 +1957,7 @@ mod tests {
             description_en: String::new(),
             description_zh: String::new(),
             bd: false,
+            permissions: Vec::new(),
         };
         let mut plugins = Plugins::default();
         plugins.entries.push(Plugin {
@@ -1934,6 +2006,7 @@ mod tests {
                 description_en: String::new(),
                 description_zh: String::new(),
                 bd: false,
+                permissions: vec![Permission::Send, Permission::Status, Permission::Navigate],
             };
             let runtime = Runtime::from_source(&manifest, source, Path::new("")).unwrap();
             plugins.entries.push(Plugin {
@@ -2167,6 +2240,7 @@ mod tests {
                 description_en: String::new(),
                 description_zh: String::new(),
                 bd: false,
+                permissions: vec![Permission::Send, Permission::Status, Permission::Navigate],
             };
             let runtime = Runtime::from_source(&manifest, source, Path::new("")).unwrap();
             plugins.entries.push(Plugin {
@@ -2195,48 +2269,52 @@ mod tests {
         }))
         .unwrap()
     }
+    /// 受信・タイマー・開始時からの送信や状態の変更は 1 件も出ず、繰り返すプラグインは止まる
     #[test]
-    fn automatic_send_loop_stops_at_shared_limit() {
-        let (mut plugins, _) = scripted(&[(
-            "loop",
-            "return {on_message=function() riscord.send_message('2', 'reply') end}",
-        )]);
-        for _ in 0..MAX_PLUGIN_SENDS_PER_MINUTE {
-            plugins.event(&message("reply"));
-            assert_eq!(plugins.tick().0.len(), 1);
-        }
-        plugins.event(&message("reply"));
-        assert!(plugins.tick().0.is_empty());
-        assert!(!plugins.on("loop"));
-        assert!(plugins.entries[0].error.is_some());
-    }
-
-    #[test]
-    fn send_limit_is_shared_and_expires() {
+    fn automatic_sends_are_refused_and_repeated_attempts_stop_the_plugin() {
         let (mut plugins, _) = scripted(&[
             (
-                "a",
+                "loop",
                 "return {on_message=function() riscord.send_message('2', 'reply') end}",
             ),
             (
-                "b",
-                "return {on_message=function() riscord.send_message('2', 'reply') end}",
+                "timer",
+                "local function f() riscord.send_message('2', 'x') riscord.set_status('dnd') riscord.open_channel('2') end
+                 return {start=function() riscord.set_timeout(0, f) end}",
             ),
+            ("theme", "return {on_display=function(s) return s .. '!' end}"),
         ]);
-        plugins.recent_sends.extend(std::iter::repeat_n(
-            Instant::now(),
-            MAX_PLUGIN_SENDS_PER_MINUTE - 1,
-        ));
-        plugins.event(&message("hello"));
-        assert_eq!(plugins.tick().0.len(), 1);
-        assert!(!plugins.on("b"));
-        plugins.recent_sends = std::iter::repeat_n(
-            Instant::now() - Duration::from_secs(61),
-            MAX_PLUGIN_SENDS_PER_MINUTE,
-        )
-        .collect();
-        plugins.event(&message("hello"));
-        assert_eq!(plugins.tick().0.len(), 1);
+        std::thread::sleep(Duration::from_millis(110));
+        for i in 0..1000 {
+            plugins.event(&message("reply"));
+            assert!(plugins.tick().0.is_empty(), "{i}");
+        }
+        assert!(!plugins.on("loop"));
+        assert!(plugins.entries[0].error.is_some());
+        assert!(plugins.on("timer"), "数回だけなら止めない");
+        assert_eq!(plugins.transform("on_display", "hi", "1"), "hi!");
+    }
+
+    /// plugin.toml に書いていない操作は、ユーザーの操作の中でも断る
+    #[test]
+    fn undeclared_permissions_are_refused() {
+        let toml = |permissions: &str| {
+            toml::from_str::<Manifest>(&format!(
+                "id='a'\nname='a'\nversion='1'\napi=1\nentry='main.lua'\n{permissions}"
+            ))
+        };
+        let m = toml("").unwrap();
+        assert!(m.permissions.is_empty());
+        assert!(toml("permissions=['network']").is_err());
+        let gate = |permissions| Gate {
+            permissions,
+            user: Rc::new(Cell::new(true)),
+            blocked: Default::default(),
+        };
+        assert!(gate(m.permissions).allow(Permission::Send).is_err());
+        let m = toml("permissions=['send']").unwrap();
+        assert!(gate(m.permissions.clone()).allow(Permission::Send).unwrap());
+        assert!(gate(m.permissions).allow(Permission::Status).is_err());
     }
     #[test]
     fn clip_counts_characters_in_every_language() {
@@ -2402,28 +2480,25 @@ mod tests {
             .all(|a| !matches!(a, Action::Speak(_))));
         assert!(plugins.on("noisy"));
     }
-    /// 手で打ったコマンドの送信は自動送信の上限に数えない
+    /// 手で打ったコマンドからは 1 回につき 1 件送れる
     #[test]
-    fn command_sends_do_not_count_as_automatic() {
+    fn each_command_sends_at_most_one_message() {
         let mut plugins = only("better-formatting-redux");
-        for i in 0..MAX_PLUGIN_SENDS_PER_MINUTE * 3 {
+        for i in 0..15 {
             assert!(plugins.command(&format!("/fw hello {i}"), "1"));
             let actions = plugins.tick().0;
             assert!(
-                matches!(&actions[..], [Action::Send(c, _, false)] if c == "1"),
+                matches!(&actions[..], [Action::Send(c, _, p)] if c == "1" && p == "better-formatting-redux"),
                 "{actions:?}"
             );
         }
         assert!(plugins.on("better-formatting-redux"));
-        assert!(plugins.recent_sends.is_empty());
-        // 1 回のコマンドで数えないのは MAX_USER_SENDS_PER_ACTION 件まで
         let (mut plugins, _) = scripted(&[(
             "burst",
-            "return {commands={burst=function(_, c) for i = 1, 4 do riscord.send_message(c, 'x') end return true end}}",
+            "return {commands={burst=function(_, c) for i = 1, 3 do riscord.send_message(c, 'x') end return true end}}",
         )]);
         assert!(plugins.command("/burst", "1"));
-        assert_eq!(plugins.tick().0.len(), 4);
-        assert_eq!(plugins.recent_sends.len(), 4 - MAX_USER_SENDS_PER_ACTION);
+        assert_eq!(plugins.tick().0.len(), 1);
     }
     /// 部品が上限を超えたら切ったことを知らせる
     #[test]
@@ -2437,16 +2512,16 @@ mod tests {
         assert_eq!(items[MAX_PAGE_ITEMS - 1].label, "x100");
         assert!(items[MAX_PAGE_ITEMS].label.contains("50"));
     }
-    /// stop() の中で積んだ操作（状態を戻すなど）も次の tick で届く
+    /// stop() の中で積んだ操作も次の tick で届く。通信が起きる操作は断る
     #[test]
     fn actions_queued_in_stop_are_delivered() {
         let (mut plugins, mut enabled) = scripted(&[(
             "away",
-            "return {stop=function() riscord.set_status('online') end}",
+            "return {stop=function() riscord.set_status('online') riscord.copy('x') end}",
         )]);
         plugins.toggle("away", &mut enabled);
         assert!(!plugins.on("away"));
-        assert_eq!(plugins.tick().0, vec![Action::SetStatus("online".into())]);
+        assert_eq!(plugins.tick().0, vec![Action::Copy("x".into())]);
         assert!(plugins.tick().0.is_empty());
     }
     /// タイマーが動いても、表示が変わりうるときだけ revision を上げる
@@ -2607,6 +2682,7 @@ mod tests {
                 description_en: String::new(),
                 description_zh: String::new(),
                 bd: false,
+                permissions: vec![Permission::Send, Permission::Status, Permission::Navigate],
             };
             plugins.entries.push(Plugin {
                 manifest,

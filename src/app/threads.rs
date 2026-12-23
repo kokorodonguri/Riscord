@@ -479,13 +479,15 @@ impl App {
         match parsed {
             Ok(Ok((threads, firsts, has_more, _))) => {
                 v.loading = false;
+                let before = v.items.len();
                 let have: HashSet<String> = v.items.iter().map(|t| t.id.clone()).collect();
                 v.items
                     .extend(threads.into_iter().filter(|t| !have.contains(&t.id)));
                 for m in firsts {
                     v.first_messages.insert(m.channel_id.clone(), m);
                 }
-                v.has_more = has_more;
+                // 新しいものが無かったら、同じ所を読み続けないようここで終わりにする
+                v.has_more = has_more && v.items.len() > before;
             }
             Ok(Err(Some(wait))) if v.retries < THREAD_RETRIES => {
                 v.retries += 1;

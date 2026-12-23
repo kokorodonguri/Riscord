@@ -5,7 +5,6 @@ use anyhow::{bail, Result};
 use futures_util::SinkExt;
 #[cfg(test)]
 use futures_util::StreamExt;
-use reqwest::{header::AUTHORIZATION, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -19,6 +18,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 mod fluxer;
+pub mod guard;
+mod guild_store;
+pub mod limiter;
+mod lone;
+pub mod request_log;
 mod rest;
 #[cfg(test)]
 use crate::inflate::Inflater;
@@ -35,20 +39,20 @@ impl Api {
     /// ApiCall を実行して、返ってきた JSON（本文がなければ Null）を返す
     async fn call(&self, call: &ApiCall) -> anyhow::Result<Value> {
         let (method, path, body) = call.route();
-        let r = self.request(method, &path, body.as_ref()).await?;
-        let bytes = r.bytes().await?;
+        let bytes = match call {
+            // 投票・スタンプなど。本文の送信と同じく、送り直しても二重にならないようにする
+            ApiCall::SendMessage { channel_id, body } => {
+                self.send_message(0, channel_id, body.clone(), None, true)
+                    .await?
+            }
+            _ => self.request(method, &path, body.as_ref()).await?,
+        };
         if bytes.is_empty() {
             return Ok(Value::Null);
         }
         Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 }
-
-/// 計測用のテストがつなぐ Discord のゲートウェイ（本番は Service::gateway_url）
-#[cfg(test)]
-const GATEWAY: &str = "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream";
-#[cfg(test)]
-const API: &str = "https://discord.com/api/v10";
 
 /// テキスト・圧縮バイナリのどちらで届いても JSON にする。まだ途中なら None
 #[cfg(test)]
@@ -66,7 +70,7 @@ pub fn debug_typing() -> bool {
 }
 
 fn identify_properties() -> Value {
-    json!({ "os": "Linux", "browser": "Discord Client", "device": "" })
+    json!({ "os": std::env::consts::OS, "browser": "Riscord", "device": "Riscord" })
 }
 
 /// メッセージ送信の追加の指定（同梱プラグイン用）
@@ -101,6 +105,8 @@ pub enum Cmd {
     /// reply_to = 返信先のメッセージID
     /// files = 添付ファイル（名前, 中身）
     Send {
+        /// 送信ごとに違う番号。結果のイベントに付けて返す
+        id: u64,
         channel_id: String,
         content: String,
         reply_to: Option<String>,
@@ -109,6 +115,8 @@ pub enum Cmd {
         extra: SendExtra,
     },
     Edit {
+        /// 送信ごとに違う番号
+        send_id: u64,
         channel_id: String,
         id: String,
         content: String,
@@ -197,6 +205,8 @@ pub enum VoiceStatus {
 
 pub enum Event {
     Me(User),
+    /// Discord が CAPTCHA やアカウントの確認を求めた・接続を遮断したので、しばらく送るのを止めた（利用者向けの文）
+    AccountWarning(String),
     AuthFailed,
     LoginFailed,
     MessagesFailed(String),
@@ -208,19 +218,24 @@ pub enum Event {
     AckFailed {
         channel_id: String,
         message_id: String,
+        /// Discord に断られた。同じ既読は送り直さない
+        refused: bool,
     },
     ComposeResult {
+        id: u64,
         channel_id: String,
         result: Result<Option<Message>, ()>,
     },
     /// 分けて送った長文の前半だけが届いた。remaining は届いていない残り（ComposeResult の Err の直前に送る）。
     /// 全文を戻して送り直すと、届いた分がもう一度投稿されてしまうため
     ComposePartial {
+        id: u64,
         channel_id: String,
         remaining: String,
     },
     /// 送信・編集が Discord に断られた（確実に届いていない）。理由を添えて ComposeResult の直前に送る
     ComposeRejected {
+        id: u64,
         channel_id: String,
         reason: String,
     },
@@ -398,7 +413,14 @@ pub fn spawn(
     status: MyPresence,
     ctx: crate::wake::Waker,
     ctl: Arc<VoiceCtl>,
-) -> (UnboundedSender<Cmd>, std::sync::mpsc::Receiver<Event>) {
+    log: Arc<request_log::RequestLog>,
+) -> (
+    UnboundedSender<Cmd>,
+    std::sync::mpsc::Receiver<Event>,
+    Arc<limiter::Account>,
+) {
+    let account = limiter::for_token(&token);
+    let shared = account.clone();
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (ev_tx, ev_rx) = std::sync::mpsc::channel();
     let tx = Tx { tx: ev_tx, ctx };
@@ -416,9 +438,9 @@ pub fn spawn(
                 return tx.send(Event::LoginFailed);
             }
         };
-        rt.block_on(run(token, service, status, tx, cmd_rx, ctl));
+        rt.block_on(run(token, service, status, tx, cmd_rx, ctl, log, account));
     });
-    (cmd_tx, ev_rx)
+    (cmd_tx, ev_rx, shared)
 }
 
 /// 通信用ランタイムのワーカー数。仕事はほぼ通信の待ちで、重いデコードは spawn_blocking に逃がしているので、
@@ -466,20 +488,52 @@ impl GuildPerms {
     }
 }
 
+#[derive(Default)]
 struct ApiLimits {
-    concurrent: tokio::sync::Semaphore,
-    uploads: tokio::sync::Semaphore,
-    cooldown: tokio::sync::Mutex<tokio::time::Instant>,
-    routes: tokio::sync::Mutex<HashMap<String, tokio::time::Instant>>,
+    /// レート制限・CAPTCHA などのあとの停止・統計（つなぎ直しても同じもの）
+    account: Arc<limiter::Account>,
+    log: Arc<request_log::RequestLog>,
+    /// ゲートウェイで届いたサーバーの中身。あれば REST で取りに行かない（使わない接続先では None）
+    guilds: Option<Arc<guild_store::GuildStore>>,
+    /// 止めたことを画面に知らせる先
+    warn: Option<Tx>,
+    /// 送っている途中か、届いたか分からない送信。同じ内容をもう一度送るときは同じ nonce を使う
+    unsure: Mutex<Vec<Unsure>>,
 }
 
-impl Default for ApiLimits {
-    fn default() -> Self {
-        Self {
-            concurrent: tokio::sync::Semaphore::new(8),
-            uploads: tokio::sync::Semaphore::new(2),
-            cooldown: tokio::sync::Mutex::new(tokio::time::Instant::now()),
-            routes: tokio::sync::Mutex::new(HashMap::new()),
+/// 結果が分からなかった送信（チャンネル・中身・nonce・時刻）
+struct Unsure {
+    channel: String,
+    body: Value,
+    nonce: String,
+    at: tokio::time::Instant,
+    /// これが届けば全部届いたことになる（分けて送った前半ではない）
+    whole: bool,
+    /// どの送信か（Cmd::Send の id。投票などは 0）
+    id: u64,
+    /// まだ応答を待っている
+    in_flight: bool,
+    /// 応答より先に、ゲートウェイから届いた
+    arrived: bool,
+}
+/// Discord が同じ nonce を見分けるのは「数分」なので、それより短くする
+const UNSURE_TTL: Duration = Duration::from_secs(120);
+
+impl limiter::Hooks for ApiLimits {
+    fn log(&self, method: &reqwest::Method, path: &str, result: &str) {
+        self.log.rest(method, path, result);
+    }
+    fn paused(&self, paused: &guard::Paused) {
+        self.log.note(&format!("PAUSED {:?}", paused.reason));
+        // このあと強制終了されても、原因を追えるように残す
+        self.log.flush();
+        if let Some(tx) = &self.warn {
+            tx.send(Event::AccountWarning(paused.to_string()));
+        }
+    }
+    fn unauthorized(&self) {
+        if let Some(tx) = &self.warn {
+            tx.send(Event::AuthFailed);
         }
     }
 }
@@ -491,6 +545,9 @@ const ROLE_CACHE_TTL: Duration = Duration::from_secs(300);
 
 impl Api {
     fn cached_roles(&self, guild_id: &str) -> Option<Vec<Role>> {
+        if let Some(roles) = self.limits.guilds.as_ref().and_then(|g| g.roles(guild_id)) {
+            return Some(roles);
+        }
         let cache = self.roles.lock().unwrap();
         cache
             .get(guild_id)
@@ -506,61 +563,29 @@ impl Api {
     }
 }
 
-// サーバー指定の待機時間が不正なら、パニックや無限待機を避けて操作を失敗として返す。
-fn retry_delay(value: &Value) -> Result<Duration> {
-    let seconds = match value.get("retry_after") {
-        None | Some(Value::Null) => 1.0,
-        Some(v) => v
-            .as_f64()
-            .ok_or_else(|| anyhow::anyhow!("invalid retry_after"))?,
-    };
-    if !seconds.is_finite() || !(0.0..=86_400.0).contains(&seconds) {
-        bail!("invalid retry_after");
-    }
-    Ok(Duration::from_secs_f64(seconds.max(0.1)))
-}
-
-/// 429 の Retry-After ヘッダー（秒）。無い・読めないときは None（本文の retry_after を使う）
-fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let seconds: f64 = headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    (seconds.is_finite() && (0.0..=86_400.0).contains(&seconds))
-        .then(|| Duration::from_secs_f64(seconds.max(0.1)))
-}
-
-/// X-RateLimit-Remaining が 0 なら、X-RateLimit-Reset-After（秒）を返す
-fn bucket_exhausted(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let get = |k: &str| headers.get(k)?.to_str().ok()?.trim().parse::<f64>().ok();
-    if get("x-ratelimit-remaining")? > 0.0 {
-        return None;
-    }
-    let after = get("x-ratelimit-reset-after")?;
-    // 長すぎる値は信用しない（429 のときの扱いと同じく 2 分まで）
-    (after.is_finite() && (0.0..=120.0).contains(&after)).then(|| Duration::from_secs_f64(after))
-}
+/// レート制限と順番待ちに使ってよい時間。読み込み・書き込み・添付の送信
+const READ_WAIT: Duration = Duration::from_secs(60);
+const WRITE_WAIT: Duration = Duration::from_secs(30);
+const UPLOAD_WAIT: Duration = Duration::from_secs(120);
 
 impl Api {
+    /// 送って、返ってきた本文を返す
     async fn request(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<reqwest::Response> {
+    ) -> Result<Arc<[u8]>> {
         if self.cdn.fluxer {
             let (path, body) = fluxer::rest_route(&method, path, body);
             return self
-                .request_with(method, &path, false, |req| match &body {
+                .request_with(method, &path, body.as_ref(), false, |req| match &body {
                     Some(b) => req.json(b),
                     None => req,
                 })
                 .await;
         }
-        self.request_with(method, path, false, |req| match body {
+        self.request_with(method, path, body, false, |req| match body {
             Some(b) => req.json(b),
             None => req,
         })
@@ -568,145 +593,132 @@ impl Api {
     }
 
     /// build で本文を付ける（429 で再送するたびに作り直す。multipart は使い回せないため）
-    /// upload は添付付きの送信。送り終わるまで時間がかかるので、普通のリクエストとは別の枠で数える
-    /// （大きな添付を並べて送っている間に、既読や履歴の読み込みが待たされないように）
+    /// body は操作の種類を見分けるためだけに使う（送るのは build が付けたもの）。
+    /// upload は添付付きの送信
     async fn request_with(
         &self,
         method: reqwest::Method,
         path: &str,
+        body: Option<&Value>,
         upload: bool,
-        build: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response> {
-        const MAX_RETRIES: usize = 3;
+        build: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder + Send + Sync,
+    ) -> Result<Arc<[u8]>> {
         // パスは discord.com/api の下だけ。".." や "#" で別の場所を指すものは送らない（トークンが付くため）
         if !path_is_safe(path) {
             bail!("invalid API path");
         }
-        let route = route_key(&method, path);
-        for attempt in 0..=MAX_RETRIES {
-            // 待ちを終えてから送る枠を取るまでの間に、同じルートが 429 を受けて待ちが延びることがある。
-            // 枠を取ったあとにもう一度確かめ、待つ必要があれば枠を返して待ち直す（429 を重ねて踏まない）
-            let _permit = tokio::time::timeout(Duration::from_secs(120), async {
-                loop {
-                    loop {
-                        let until = self.cooldown_until(&route).await;
-                        if until <= tokio::time::Instant::now() {
-                            break;
-                        }
-                        tokio::time::sleep_until(until).await;
-                    }
-                    let permit = if upload {
-                        &self.limits.uploads
-                    } else {
-                        &self.limits.concurrent
-                    }
-                    .acquire()
-                    .await?;
-                    if self.cooldown_until(&route).await <= tokio::time::Instant::now() {
-                        return Ok::<_, tokio::sync::AcquireError>(permit);
-                    }
-                }
-            })
-            .await??;
-            let base = &*self.base;
-            let req = build(
-                self.http
-                    .request(method.clone(), format!("{base}{path}"))
-                    .header(AUTHORIZATION, &self.token),
+        let max_wait = match (upload, method == reqwest::Method::GET) {
+            (true, _) => UPLOAD_WAIT,
+            (_, true) => READ_WAIT,
+            _ => WRITE_WAIT,
+        };
+        let call = limiter::Call {
+            http: &self.http,
+            base: &self.base,
+            token: &self.token,
+            discord: !self.cdn.fluxer,
+            method,
+            path,
+            body,
+            upload,
+            max_wait,
+        };
+        Ok(self
+            .limits
+            .account
+            .send(&call, &*self.limits, build)
+            .await?)
+    }
+
+    /// メッセージを 1 通送る。送信ごとに違う nonce を付け、二重に送っても 1 通になるようにする。
+    /// 前に結果が分からなかった送信と同じ中身なら、同じ nonce で送る（届いていれば Discord がそれを返す）。
+    /// 応答が来なくても、ゲートウェイから届いていれば成功（空の本文）にする
+    async fn send_message(
+        &self,
+        id: u64,
+        channel_id: &str,
+        mut body: Value,
+        files: Option<&[(String, bytes::Bytes)]>,
+        whole: bool,
+    ) -> Result<Arc<[u8]>> {
+        let key = {
+            let sizes: Vec<_> = files
+                .unwrap_or_default()
+                .iter()
+                .map(|(name, data)| (name, data.len()))
+                .collect();
+            json!([body, sizes])
+        };
+        let (nonce, again) = {
+            let mut unsure = self.limits.unsure.lock().unwrap();
+            // 同じチャンネルに別のものを送ったら、前の分はもう送り直さないとみなす
+            let old = unsure
+                .iter()
+                .position(|u| u.channel == channel_id && !u.in_flight)
+                .map(|i| unsure.remove(i))
+                .filter(|u| u.body == key && u.at.elapsed() < UNSURE_TTL);
+            if unsure.len() >= 32 {
+                let oldest = unsure.iter().position(|u| !u.in_flight).unwrap_or(0);
+                unsure.remove(oldest);
+            }
+            let again = old.is_some();
+            let (nonce, at) = old.map_or_else(
+                || (nonce(), tokio::time::Instant::now()),
+                |u| (u.nonce, u.at),
             );
-            let r = req.send().await?;
-            match r.status() {
-                StatusCode::TOO_MANY_REQUESTS => {
-                    if attempt == MAX_RETRIES {
-                        bail!(
-                            "{}",
-                            tr!(
-                                "Discord のレート制限: 再試行回数を超えました",
-                                "Discord rate limit: too many retries",
-                                "Discord 速率限制：超过重试次数",
-                            )
-                        );
-                    }
-                    // 待ち時間はまずヘッダーから。本文が JSON でない 429 は Cloudflare の締め出しなので、待っても無駄
-                    let header = retry_after_header(r.headers());
-                    let text = r.text().await.unwrap_or_default();
-                    let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                        bail!(
-                            "{}",
-                            tr!(
-                                "Discord への接続が一時的に制限されています。しばらく待ってから試してください",
-                                "Access to Discord is temporarily blocked. Please wait a while and try again",
-                                "与 Discord 的连接暂时受到限制。请稍后再试",
-                            )
-                        );
-                    };
-                    let delay = match header {
-                        Some(delay) => delay,
-                        None => retry_delay(&v)?,
-                    };
-                    if delay > Duration::from_secs(120) {
-                        bail!(
-                            "{}",
-                            tr!(
-                                "Discord のレート制限: 待機時間が長すぎます",
-                                "Discord rate limit: the wait is too long",
-                                "Discord 速率限制：等待时间过长",
-                            )
-                        );
-                    }
-                    let deadline = tokio::time::Instant::now() + delay;
-                    if v["global"].as_bool().unwrap_or(false) {
-                        let mut until = self.limits.cooldown.lock().await;
-                        *until = (*until).max(deadline);
-                    } else {
-                        let mut routes = self.limits.routes.lock().await;
-                        routes.retain(|_, until| *until > tokio::time::Instant::now());
-                        let until = routes.entry(route.clone()).or_insert(deadline);
-                        *until = (*until).max(deadline);
-                    }
-                }
-                StatusCode::UNAUTHORIZED => return Err(anyhow::Error::msg(UnauthorizedMarker)),
-                s if !s.is_success() => {
-                    self.note_bucket(&route, r.headers()).await;
-                    let body = r.text().await.unwrap_or_default();
-                    return Err(anyhow::Error::new(HttpError {
-                        status: s.as_u16(),
-                        head: format!("{method} {path}: {s}"),
-                        body,
-                    }));
-                }
-                _ => {
-                    self.note_bucket(&route, r.headers()).await;
-                    return Ok(r);
-                }
+            unsure.push(Unsure {
+                channel: channel_id.to_owned(),
+                body: key,
+                nonce: nonce.clone(),
+                at,
+                whole,
+                id,
+                in_flight: true,
+                arrived: false,
+            });
+            (nonce, again)
+        };
+        body["nonce"] = json!(nonce);
+        if !self.cdn.fluxer {
+            body["enforce_nonce"] = json!(true);
+        }
+        let path = format!("/channels/{channel_id}/messages");
+        let sent = match files {
+            None => {
+                self.request(reqwest::Method::POST, &path, Some(&body))
+                    .await
+            }
+            Some(files) => {
+                let payload = body.to_string();
+                self.request_with(reqwest::Method::POST, &path, None, true, |req| {
+                    req.multipart(upload_form(&payload, files))
+                })
+                .await
+            }
+        };
+        let unknown = sent.as_ref().is_err_and(|e| {
+            e.downcast_ref::<ApiError>()
+                .is_some_and(|e| !e.not_processed())
+        });
+        let mut unsure = self.limits.unsure.lock().unwrap();
+        if let Some(i) = unsure.iter().position(|u| u.nonce == nonce) {
+            if sent.is_err() && unsure[i].arrived {
+                unsure.remove(i);
+                return Ok(Arc::from(&[][..]));
+            }
+            // 送り直しが断られても、最初の分が届いたかはまだ分からない
+            if unknown || (again && sent.is_err()) {
+                unsure[i].in_flight = false;
+            } else {
+                unsure.remove(i);
             }
         }
-        unreachable!()
-    }
-
-    /// そのルートに送ってよくなる時刻（全体の待ちとルートの待ちの遅い方）
-    async fn cooldown_until(&self, route: &str) -> tokio::time::Instant {
-        let global = *self.limits.cooldown.lock().await;
-        let local = self.limits.routes.lock().await.get(route).copied();
-        local.map_or(global, |l| global.max(l))
-    }
-
-    /// バケットの残りが 0 なら、429 を踏む前にリセットまで待つよう覚えておく
-    async fn note_bucket(&self, route: &str, headers: &reqwest::header::HeaderMap) {
-        if let Some(wait) = bucket_exhausted(headers) {
-            let deadline = tokio::time::Instant::now() + wait;
-            let mut routes = self.limits.routes.lock().await;
-            let until = routes.entry(route.to_owned()).or_insert(deadline);
-            *until = (*until).max(deadline);
-        }
+        sent
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        Ok(self
-            .request(reqwest::Method::GET, path, None)
-            .await?
-            .json()
-            .await?)
+        let bytes = self.request(reqwest::Method::GET, path, None).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     async fn post(&self, path: &str, body: &Value) -> Result<()> {
@@ -721,61 +733,33 @@ impl Api {
     }
 }
 
-#[derive(Debug)]
-struct UnauthorizedMarker;
-impl std::fmt::Display for UnauthorizedMarker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(tr!(
-            "トークンが無効です (401)",
-            "Invalid token (401)",
-            "令牌无效 (401)"
-        ))
+use limiter::ApiError;
+
+/// Discord が返した失敗（401・429・止めている間は含まない）
+fn http_error(e: &anyhow::Error) -> Option<&limiter::HttpError> {
+    match e.downcast_ref::<ApiError>()? {
+        ApiError::Http(h) => Some(h),
+        _ => None,
     }
 }
 
-/// 401 以外の失敗。表示は「GET /path: 403 Forbidden (50013 Missing Permissions)」。
-/// 本文には CAPTCHA のトークンなどが入ることがあるので、表示（ログ）には code と message だけを出す
-struct HttpError {
-    status: u16,
-    /// 「GET /path: 403 Forbidden」
-    head: String,
-    /// 返ってきた本文そのまま（理由の判定に使う。ログには出さない）
-    body: String,
-}
-impl HttpError {
-    fn json(&self) -> Value {
-        serde_json::from_str(&self.body).unwrap_or_default()
+/// レート制限・停止・混雑で送らなかったときの、利用者向けの理由
+fn not_sent_reason(e: &anyhow::Error) -> Option<String> {
+    match e.downcast_ref::<ApiError>()? {
+        e @ (ApiError::Paused(_)
+        | ApiError::RateLimited(_)
+        | ApiError::Busy
+        | ApiError::Unauthorized) => Some(e.to_string()),
+        _ => None,
     }
 }
-impl std::fmt::Display for HttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.head)?;
-        let v = self.json();
-        let code = v["code"].as_u64();
-        let message: String = v["message"]
-            .as_str()
-            .unwrap_or("")
-            .chars()
-            .take(200)
-            .collect();
-        match (code, message.is_empty()) {
-            (Some(code), false) => write!(f, " ({code} {message})"),
-            (Some(code), true) => write!(f, " ({code})"),
-            (None, false) => write!(f, " ({message})"),
-            (None, true) => Ok(()),
-        }
-    }
-}
-impl std::fmt::Debug for HttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
-impl std::error::Error for HttpError {}
 
 /// 招待のエラーは CAPTCHA の秘密値を含み得るため、状態と公開エラーコードだけを表示する。
 fn invite_error_text(e: &anyhow::Error) -> String {
-    let Some(h) = e.downcast_ref::<HttpError>() else {
+    if let Some(reason) = not_sent_reason(e) {
+        return reason;
+    }
+    let Some(h) = http_error(e) else {
         return tr!(
             "通信または認証に失敗しました。接続状態とログインを確認してください。",
             "Connection or authentication failed. Check your connection and login.",
@@ -804,11 +788,11 @@ mod invite_error_tests {
 
     #[test]
     fn captcha_is_identified_without_exposing_challenge_tokens() {
-        let e = anyhow::Error::new(HttpError {
+        let e = anyhow::Error::new(ApiError::Http(limiter::HttpError {
             status: 400,
             head: "POST /invites/test: 400".into(),
             body: r#"{"captcha_key":["captcha-required"],"captcha_rqtoken":"secret-value"}"#.into(),
-        });
+        }));
         let text = invite_error_text(&e);
         assert!(text.contains("CAPTCHA"));
         assert!(!text.contains("secret-value"));
@@ -818,7 +802,25 @@ mod invite_error_tests {
 /// 送信・編集の失敗が「Discord に断られた（届いていない）」ものなら、その理由を利用者向けの言葉で返す。
 /// 通信が途中で切れたなど、届いたか分からないときは None
 pub fn compose_reject_reason(e: &anyhow::Error) -> Option<String> {
-    let h = e.downcast_ref::<HttpError>()?;
+    // 止めている間は送っていないので、確実に届いていない
+    if let Some(reason) = not_sent_reason(e) {
+        return Some(reason);
+    }
+    let error = e.downcast_ref::<ApiError>()?;
+    if let ApiError::Network {
+        maybe_sent: false, ..
+    } = error
+    {
+        return Some(
+            tr!(
+                "接続できませんでした。通信状態を確認してください",
+                "Couldn't connect. Check your connection",
+                "无法连接。请检查网络连接"
+            )
+            .into(),
+        );
+    }
+    let h = http_error(e)?;
     let body = h.json();
     let code = body["code"].as_u64().unwrap_or(0);
     let raw = body.to_string();
@@ -866,12 +868,11 @@ pub fn compose_reject_reason(e: &anyhow::Error) -> Option<String> {
 }
 
 fn is_forbidden(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<HttpError>()
-        .is_some_and(|h| h.status == 403)
+    http_error(e).is_some_and(|h| h.status == 403)
 }
 
 fn is_unauthorized(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<UnauthorizedMarker>().is_some()
+    matches!(e.downcast_ref(), Some(ApiError::Unauthorized))
 }
 
 /// サーバーごとのロールと、取得した時刻
@@ -992,7 +993,7 @@ impl SoundCache {
 
 fn api_client(connect_timeout: Duration, read_timeout: Duration) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) riscord/0.1")
+        .user_agent(crate::login::USER_AGENT)
         .connect_timeout(connect_timeout)
         // 全体の時間ではなく受信の無通信時間を制限し、大きな添付の送信を妨げない。
         .read_timeout(read_timeout)
@@ -1026,6 +1027,7 @@ impl GuildLoads {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     token: String,
     service: crate::service::Service,
@@ -1033,6 +1035,8 @@ async fn run(
     tx: Tx,
     mut cmd_rx: UnboundedReceiver<Cmd>,
     ctl: Arc<VoiceCtl>,
+    log: Arc<request_log::RequestLog>,
+    account: Arc<limiter::Account>,
 ) {
     let http = match api_client(Duration::from_secs(15), Duration::from_secs(30)) {
         Ok(http) => http,
@@ -1041,6 +1045,7 @@ async fn run(
             return tx.send(Event::LoginFailed);
         }
     };
+    let guilds = (!service.is_fluxer()).then(Arc::<guild_store::GuildStore>::default);
     let api = Api {
         base: service.api_base().into(),
         cdn: service.cdn(),
@@ -1048,9 +1053,36 @@ async fn run(
         token: token.clone(),
         roles: Default::default(),
         guild_perms: Default::default(),
-        limits: Default::default(),
+        limits: Arc::new(ApiLimits {
+            account: account.clone(),
+            log: log.clone(),
+            guilds: guilds.clone(),
+            warn: Some(tx.clone()),
+            ..Default::default()
+        }),
     };
+    account.allow_login();
+    log.note(&format!("START v{}", env!("CARGO_PKG_VERSION")));
+    // 早く終わる経路（ログイン失敗など）でも書き出す
+    struct FlushOnExit(Arc<request_log::RequestLog>);
+    impl Drop for FlushOnExit {
+        fn drop(&mut self) {
+            self.0.flush();
+        }
+    }
+    let _flush = FlushOnExit(log.clone());
+    {
+        let log = log.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let log = log.clone();
+                let _ = tokio::task::spawn_blocking(move || log.flush()).await;
+            }
+        });
+    }
 
+    let started = tokio::time::Instant::now();
     let me_id;
     match api.get::<User>("/users/@me").await {
         Ok(me) => {
@@ -1072,8 +1104,15 @@ async fn run(
         use futures_util::FutureExt;
         let tx = tx.clone();
         let task = gateway_loop(
-            token,
-            service.clone(),
+            GatewayTarget {
+                url: service.gateway_url(),
+                fluxer: service.is_fluxer(),
+                token,
+                user_id: me_id.clone(),
+                // テストでは本物の設定フォルダに触らない
+                locks: (!cfg!(test)).then(|| crate::profile::shared_dir().join("connected")),
+            },
+            api.limits.clone(),
             tx.clone(),
             gw_rx,
             status.clone(),
@@ -1110,7 +1149,23 @@ async fn run(
     // One worker per guild coalesces bursts and repeats if another request arrives
     // while the previous snapshot is in flight.
     let guild_loads = Arc::new(Mutex::new(GuildLoads::default()));
-    while let Some(cmd) = cmd_rx.recv().await {
+    // ログインに時間がかかったら、その間に頼まれた送信や変更を今になってまとめて送らない
+    let mut early = VecDeque::new();
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if started.elapsed() < STALE_WRITE {
+            early.push_back(cmd);
+        } else {
+            early.extend(drop_write(cmd, &tx));
+        }
+    }
+    loop {
+        let cmd = match early.pop_front() {
+            Some(cmd) => cmd,
+            None => match cmd_rx.recv().await {
+                Some(cmd) => cmd,
+                None => break,
+            },
+        };
         if let Cmd::Shutdown = &cmd {
             break;
         }
@@ -1316,6 +1371,7 @@ async fn run(
                     Ok(())
                 }
                 Cmd::Send {
+                    id: send_id,
                     channel_id,
                     content,
                     reply_to,
@@ -1323,7 +1379,6 @@ async fn run(
                     extra,
                 } => {
                     'send: {
-                        let path = format!("/channels/{channel_id}/messages");
                         // 分けた前半は順番どおりに届くよう、1 通ずつ待って送る
                         // i 通目で失敗したら、そこから後ろ（本文を含む）が届いていない残り
                         let unsent_from = |i: usize| {
@@ -1332,89 +1387,90 @@ async fn run(
                             rest.push(&content);
                             rest.join("\n")
                         };
-                        for (i, part) in extra.before.iter().enumerate() {
-                            let mut body =
-                                json!({ "content": part, "nonce": nonce(), "tts": false });
+                        let body_of = |content: &str, tts: bool| {
+                            let mut body = json!({ "content": content, "tts": tts });
                             if extra.flags != 0 {
                                 body["flags"] = json!(extra.flags);
                             }
                             if let Some(am) = &extra.allowed_mentions {
                                 body["allowed_mentions"] = am.clone();
                             }
-                            if let Err(e) =
-                                api.request(reqwest::Method::POST, &path, Some(&body)).await
+                            body
+                        };
+                        let reject = |e: &anyhow::Error| {
+                            eprintln!("メッセージ送信失敗: {e:#}");
+                            if let Some(reason) = compose_reject_reason(e) {
+                                tx.send(Event::ComposeRejected {
+                                    id: send_id,
+                                    channel_id: channel_id.clone(),
+                                    reason,
+                                });
+                            }
+                        };
+                        for (i, part) in extra.before.iter().enumerate() {
+                            if let Err(e) = api
+                                .send_message(
+                                    send_id,
+                                    &channel_id,
+                                    body_of(part, false),
+                                    None,
+                                    false,
+                                )
+                                .await
                             {
-                                eprintln!("分割送信失敗: {e:#}");
                                 if i > 0 {
                                     tx.send(Event::ComposePartial {
+                                        id: send_id,
                                         channel_id: channel_id.clone(),
                                         remaining: unsent_from(i),
                                     });
                                 }
-                                if let Some(reason) = compose_reject_reason(&e) {
-                                    tx.send(Event::ComposeRejected {
-                                        channel_id: channel_id.clone(),
-                                        reason,
-                                    });
-                                }
+                                reject(&e);
                                 tx.send(Event::ComposeResult {
-                                    channel_id,
+                                    id: send_id,
+                                    channel_id: channel_id.clone(),
                                     result: Err(()),
                                 });
                                 break 'send;
                             }
                         }
-                        let mut body =
-                            json!({ "content": content, "nonce": nonce(), "tts": extra.tts });
-                        if extra.flags != 0 {
-                            body["flags"] = json!(extra.flags);
-                        }
-                        if let Some(am) = &extra.allowed_mentions {
-                            body["allowed_mentions"] = am.clone();
-                        }
+                        let mut body = body_of(&content, extra.tts);
                         if let Some(id) = reply_to {
                             body["message_reference"] =
                                 json!({ "channel_id": channel_id, "message_id": id });
                         }
-                        let response = if files.is_empty() {
-                            api.request(reqwest::Method::POST, &path, Some(&body)).await
-                        } else {
+                        let files = (!files.is_empty()).then(|| {
                             body["attachments"] = files
                                 .iter()
                                 .enumerate()
                                 .map(|(i, (name, _))| json!({ "id": i, "filename": name }))
                                 .collect();
-                            let payload = body.to_string();
-                            let files = shared_files(files);
-                            api.request_with(reqwest::Method::POST, &path, true, |req| {
-                                req.multipart(upload_form(&payload, &files))
-                            })
+                            shared_files(files)
+                        });
+                        let result = api
+                            .send_message(send_id, &channel_id, body, files.as_deref(), true)
                             .await
-                        };
-                        let result = match response {
-                            Ok(response) => Ok(response.json::<Message>().await.ok()),
-                            Err(e) => {
-                                eprintln!("メッセージ送信失敗: {e:#}");
+                            .map(|sent| serde_json::from_slice(&sent).ok())
+                            .map_err(|e| {
                                 if !extra.before.is_empty() {
                                     tx.send(Event::ComposePartial {
+                                        id: send_id,
                                         channel_id: channel_id.clone(),
                                         remaining: content.clone(),
                                     });
                                 }
-                                if let Some(reason) = compose_reject_reason(&e) {
-                                    tx.send(Event::ComposeRejected {
-                                        channel_id: channel_id.clone(),
-                                        reason,
-                                    });
-                                }
-                                Err(())
-                            }
-                        };
-                        tx.send(Event::ComposeResult { channel_id, result });
+                                reject(&e);
+                            });
+                        tx.send(Event::ComposeResult {
+                            id: send_id,
+                            channel_id: channel_id.clone(),
+                            result,
+                        });
                     }
                     Ok(())
                 }
                 Cmd::Edit {
+                    send_id,
                     channel_id,
                     id,
                     content,
@@ -1432,17 +1488,18 @@ async fn run(
                         // 添付は足すだけ（attachments を書かなければ今の添付は残る）
                         let payload = json!({ "content": content }).to_string();
                         let files = shared_files(files);
-                        api.request_with(reqwest::Method::PATCH, &path, true, |req| {
+                        api.request_with(reqwest::Method::PATCH, &path, None, true, |req| {
                             req.multipart(upload_form(&payload, &files))
                         })
                         .await
                     };
                     let result = match response {
-                        Ok(response) => Ok(response.json::<Message>().await.ok()),
+                        Ok(response) => Ok(serde_json::from_slice::<Message>(&response).ok()),
                         Err(e) => {
                             eprintln!("メッセージ編集失敗: {e:#}");
                             if let Some(reason) = compose_reject_reason(&e) {
                                 tx.send(Event::ComposeRejected {
+                                    id: send_id,
                                     channel_id: channel_id.clone(),
                                     reason,
                                 });
@@ -1450,7 +1507,11 @@ async fn run(
                             Err(())
                         }
                     };
-                    tx.send(Event::ComposeResult { channel_id, result });
+                    tx.send(Event::ComposeResult {
+                        id: send_id,
+                        channel_id,
+                        result,
+                    });
                     Ok(())
                 }
                 Cmd::Delete { channel_id, id } => delete_message(&api, &tx, channel_id, id).await,
@@ -1461,6 +1522,48 @@ async fn run(
         });
     }
     shutdown(&v_tx, &gw_tx, gateway).await;
+}
+
+/// ログインを待っている間に頼まれた書き込みを、そのまま送ってよい時間
+const STALE_WRITE: Duration = Duration::from_secs(10);
+
+/// 古くなった書き込みなら、送らずに失敗として返す（入力した中身は画面に残る）。読み込みはそのまま返す
+fn drop_write(cmd: Cmd, tx: &Tx) -> Option<Cmd> {
+    let reason = tr!(
+        "接続に時間がかかったため、送りませんでした",
+        "Not sent because connecting took too long",
+        "由于连接耗时过长，未发送"
+    );
+    match cmd {
+        Cmd::Send { id, channel_id, .. }
+        | Cmd::Edit {
+            send_id: id,
+            channel_id,
+            ..
+        } => {
+            tx.send(Event::ComposeRejected {
+                id,
+                channel_id: channel_id.clone(),
+                reason: reason.into(),
+            });
+            tx.send(Event::ComposeResult {
+                id,
+                channel_id,
+                result: Err(()),
+            });
+        }
+        Cmd::Api { id, call } if call.route().0 != reqwest::Method::GET => {
+            tx.send(Event::Api {
+                id,
+                call,
+                result: Err(reason.into()),
+            });
+        }
+        Cmd::Delete { .. } => tx.send(Event::Error(reason.into())),
+        Cmd::JoinVoice { .. } => tx.send(Event::Voice(VoiceStatus::Disconnected)),
+        cmd => return Some(cmd),
+    }
+    None
 }
 
 /// ログアウト・終了の片付け。VC から抜ける op 4 を voice_task に送らせ、それを送ってからゲートウェイを閉じる。
@@ -1485,7 +1588,24 @@ async fn shutdown(
 
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
+/// 起動直後に READY を待つ長さ。過ぎたら REST で取る
+const READY_WAIT: Duration = Duration::from_secs(5);
+
 async fn load_guild_channels(api: &Api, tx: &Tx, me: &str, gid: String) -> Result<()> {
+    if let Some(store) = &api.limits.guilds {
+        store.wait_ready(READY_WAIT).await;
+        if let Some(g) = store.get(&gid) {
+            let base = if g.owner {
+                u64::MAX
+            } else {
+                model::base_permissions(&gid, &g.roles, &g.my_roles)
+            };
+            let channels = model::visible_channels(g.channels, &gid, base, &g.my_roles, me);
+            tx.send(Event::GuildRoles(gid.clone(), g.roles));
+            tx.send(Event::GuildChannels(gid, channels));
+            return Ok(());
+        }
+    }
     let channel_path = format!("/guilds/{gid}/channels");
     let role_path = format!("/guilds/{gid}/roles");
     let member_path = format!("/guilds/{gid}/members/{me}");
@@ -1537,11 +1657,18 @@ async fn send_ack(api: &Api, tx: &Tx, channel_id: String, message_id: String) ->
             &json!({ "token": null }),
         )
         .await;
-    if result.is_err() {
+    if let Err(e) = &result {
+        // 権限がない・消えたチャンネルなど、断られたものは送り直しても同じ
+        let refused = http_error(e).is_some_and(|h| matches!(h.status, 403 | 404));
         tx.send(Event::AckFailed {
             channel_id,
             message_id,
+            refused,
         });
+        // 止めている間の再試行は通信しない。そのたびにエラーを出さない
+        if refused || not_sent_reason(e).is_some() {
+            return Ok(());
+        }
     } else {
         tx.send(Event::AckSucceeded {
             channel_id,
@@ -1665,7 +1792,7 @@ async fn update_profile(
             )
             .await
             .map_err(|e| profile_error_text(&e))?;
-        if let Ok(u) = r.json::<User>().await {
+        if let Ok(u) = serde_json::from_slice::<User>(&r) {
             tx.send(Event::Me(u));
         }
     }
@@ -1690,8 +1817,11 @@ async fn update_profile(
 
 /// プロフィールの保存に失敗した理由（利用者向け）
 pub fn profile_error_text(e: &anyhow::Error) -> String {
+    if let Some(reason) = not_sent_reason(e) {
+        return reason;
+    }
     eprintln!("プロフィール保存失敗: {e:#}");
-    let Some(h) = e.downcast_ref::<HttpError>() else {
+    let Some(h) = http_error(e) else {
         return tr!(
             "保存できませんでした。通信状態を確認してください",
             "Couldn't save. Check your connection",
@@ -1759,6 +1889,7 @@ fn shared_files(files: Vec<(String, Vec<u8>)>) -> Vec<(String, bytes::Bytes)> {
         .collect()
 }
 
+/// 送信ごとに違う番号
 fn nonce() -> String {
     const EPOCH: u64 = 1_420_070_400_000;
     let ms = std::time::SystemTime::now()
@@ -1766,7 +1897,12 @@ fn nonce() -> String {
         .unwrap_or_default()
         .as_millis() as u64;
     // 時計が 2015 年より前にずれていても桁あふれさせない
-    (ms.saturating_sub(EPOCH) << 22).to_string()
+    let now = ms.saturating_sub(EPOCH) << 22;
+    // 同じミリ秒に作っても、時計が戻っても重ならないようにする
+    static LAST: Mutex<u64> = Mutex::new(0);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = now.max(*last + 1);
+    last.to_string()
 }
 
 fn presence_payload(p: &MyPresence) -> Value {
@@ -1791,33 +1927,158 @@ fn presence_data(p: &MyPresence) -> Value {
     json!({ "status": p.status, "since": 0, "activities": activities, "afk": false })
 }
 
-/// 再開用の接続先に Hello まで行かずにこの回数続けて失敗したら、既定の接続先に戻す
-const RESUME_URL_ATTEMPTS: u32 = 3;
-
-async fn gateway_loop(
+/// つなぐ先とアカウント
+struct GatewayTarget {
+    url: String,
+    fluxer: bool,
     token: String,
-    service: crate::service::Service,
+    user_id: String,
+    /// 同じアカウントの接続を 1 本にするための、ロックの置き場所（テストでは使わない）
+    locks: Option<std::path::PathBuf>,
+}
+
+impl ApiLimits {
+    /// 自分の送信がゲートウェイから届いた。失敗と伝えたあとの送信なら、そのチャンネルと id を返す
+    fn confirm_sent(&self, raw: &str) -> Option<(String, u64)> {
+        #[derive(serde::Deserialize)]
+        struct Sent {
+            channel_id: String,
+            #[serde(default)]
+            nonce: Value,
+        }
+        let mut unsure = self.unsure.lock().unwrap();
+        if unsure.is_empty() {
+            return None;
+        }
+        let sent: Sent = serde_json::from_str(raw).ok()?;
+        let i = unsure
+            .iter()
+            .position(|u| sent.nonce == *u.nonce && sent.channel_id == u.channel)?;
+        if unsure[i].in_flight {
+            unsure[i].arrived = true;
+            return None;
+        }
+        // 投票などは画面に知らせる先がない。もう一度押されても二重にならないよう、nonce を残しておく
+        if unsure[i].id == 0 {
+            return None;
+        }
+        // 分けて送った前半なら残りがあるので、全部届いたことにはしない
+        let u = unsure.remove(i);
+        u.whole.then_some((u.channel, u.id))
+    }
+}
+
+/// ゲートウェイにつなぎ、切れたらつなぎ直し続ける
+async fn gateway_loop(
+    target: GatewayTarget,
+    limits: Arc<ApiLimits>,
     tx: Tx,
     mut out: UnboundedReceiver<Value>,
     status: Arc<Mutex<MyPresence>>,
     v_tx: UnboundedSender<VoiceMsg>,
 ) {
-    let mut session = GatewaySession::default();
-    // つながらなかった回数（Hello が届いたら数え直す）と、identify が READY まで行かなかった回数は別に数える。
-    // 一緒に数えると、しばらくオフラインだったあとの再開失敗（op 9）で一からのログインまで何分も待ってしまう
-    let mut conn_failures: u32 = 0;
-    let mut identify_failures: u32 = 0;
-    // 再開用の接続先（resume_gateway_url）に、Hello まで行かずに続けて失敗した回数
-    let mut resume_url_failures: u32 = 0;
+    let (log, account) = (limits.log.clone(), limits.account.clone());
+    let mut session = GatewaySession {
+        observer: Some({
+            let (limits, tx) = (limits.clone(), tx.clone());
+            Arc::new(move |t, d| {
+                if let Some(guilds) = &limits.guilds {
+                    guilds.apply(t, d);
+                }
+                if t == "MESSAGE_CREATE" {
+                    if let Some((channel_id, id)) = limits.confirm_sent(d) {
+                        tx.send(Event::ComposeResult {
+                            channel_id,
+                            id,
+                            result: Ok(None),
+                        });
+                    }
+                }
+            })
+        }),
+        on_send: Some({
+            let account = account.clone();
+            Arc::new(move |op| account.gateway_sent(op))
+        }),
+        ..Default::default()
+    };
+    // 前の接続が閉じるまで待つ（ログインし直した直後など）。ほかの Riscord がつないでいる間も待つ
+    let notice = || {
+        log.note("GATEWAY waiting (same account is connected elsewhere)");
+        tx.send(Status(
+            tr!(
+                "同じアカウントが別の Riscord で接続中です。そちらを閉じるとつながります",
+                "This account is connected in another Riscord. Close it to connect here",
+                "此账号已在另一个 Riscord 中连接。关闭它后即可在此连接"
+            )
+            .into(),
+        ));
+    };
+    let waiting = async {
+        let slot = account.gateway.clone().acquire_owned();
+        tokio::pin!(slot);
+        let slot = match tokio::time::timeout(Duration::from_secs(3), &mut slot).await {
+            Ok(slot) => slot,
+            Err(_) => {
+                notice();
+                slot.await
+            }
+        };
+        let alone = match &target.locks {
+            Some(dir) => Some(lone::wait(dir, &target.user_id, notice).await),
+            None => None,
+        };
+        (slot, alone)
+    };
+    let Some(_only) = session.queue_while(&mut out, waiting).await else {
+        return;
+    };
+    account.stats.update(|s| s.gateway_stop = None);
+    /// 抜けるとき（止められたときも）に、つながっている数を戻す
+    struct Connected<'a>(&'a limiter::Account);
+    impl Drop for Connected<'_> {
+        fn drop(&mut self) {
+            self.0.stats.update(|s| s.connections = 0);
+        }
+    }
+    let mut backoff = crate::gateway::Backoff::default();
     loop {
         let mut ready = false;
         let mut hello = false;
         // 今回は再開ではなく identify を送る接続か
         let identifying = session.resumable().is_none();
-        let via_resume_url = !identifying && session.resume_url.is_some();
-        let end = gateway_once(
-            &service,
-            &token,
+        // identify は続けて送らない（画面の開き直しやログインのやり直しも合わせて数える）
+        let wait = account.identify_wait();
+        if identifying && wait > Duration::from_secs(10) {
+            let minutes = wait.as_secs().div_ceil(60);
+            tx.send(Status(tr!(
+                "ログインし直しが続いたため、約 {minutes} 分待ってからつなぎます",
+                "Too many logins in a row. Connecting in about {minutes} min",
+                "连续重新登录过多，约 {minutes} 分钟后再连接",
+            )));
+        }
+        if identifying
+            && !wait.is_zero()
+            && session
+                .queue_while(&mut out, tokio::time::sleep(wait))
+                .await
+                .is_none()
+        {
+            return;
+        }
+        session.last_close = None;
+        let started = tokio::time::Instant::now();
+        log.note(if identifying {
+            "GATEWAY connect (identify)"
+        } else {
+            "GATEWAY connect (resume)"
+        });
+        account.stats.update(|s| s.connections = 1);
+        let connected = Connected(&account);
+        let end = gateway_once_at(
+            &target.url,
+            target.fluxer,
+            &target.token,
             &tx,
             &mut out,
             &status,
@@ -1831,48 +2092,37 @@ async fn gateway_loop(
             eprintln!("ゲートウェイ切断: {e:#}");
             GatewayEnd::Resume
         });
+        drop(connected);
+        log.note(&format!(
+            "GATEWAY end after {}s hello={hello} ready={ready} close={}{}",
+            started.elapsed().as_secs(),
+            session
+                .last_close
+                .map_or_else(|| "-".to_string(), |c| c.to_string()),
+            if end == GatewayEnd::Reidentify {
+                " session lost"
+            } else {
+                ""
+            }
+        ));
         // 画面側が閉じた（ログアウト・終了）ならつなぎ直さない
         if session.closing || out.is_closed() {
             return;
         }
-        // Discord まで届いた（Hello を受けた）なら、つなぎ直しの待ち時間を最初に戻す
-        if hello {
-            conn_failures = 0;
-            resume_url_failures = 0;
-        } else if via_resume_url {
-            // 再開用の接続先がなくなった（長いスリープの間にノードが外れたなど）なら、既定の接続先で再開する。
-            // そこで再開できなければ op 9 が届き、一からログインし直す
-            resume_url_failures += 1;
-            if resume_url_failures >= RESUME_URL_ATTEMPTS {
-                eprintln!("再開用の接続先につながらないので、既定の接続先に戻します");
-                session.resume_url = None;
-                resume_url_failures = 0;
-            }
+        if let GatewayEnd::Fatal(msg) = end {
+            account.stats.update(|s| s.gateway_stop = Some(msg.clone()));
+            tx.send(Status(tr!("エラー: {msg}", "Error: {msg}", "错误：{msg}",)));
+            return;
         }
-        // ログインできた（READY / RESUMED まで行った）なら、identify の待ち時間を最初に戻す
-        if ready {
-            identify_failures = 0;
-        }
-        // identify を送ったのに READY まで行かずに切れた（identify は 1 日の回数に上限がある）
-        let identify_failed = identifying && hello && !ready;
-        let wait = match end {
-            GatewayEnd::Fatal(msg) => {
-                tx.send(Status(tr!("エラー: {msg}", "Error: {msg}", "错误：{msg}",)));
-                return;
-            }
-            // 再開できないと言われたら一からログインし直す。最低 1〜5 秒、失敗が続けばもっと待つ
-            GatewayEnd::Reidentify => {
-                session.reset_keeping_unsent();
-                identify_failures = identify_failures.saturating_add(1);
-                reidentify_delay(identify_failures - 1)
-            }
-            GatewayEnd::Resume if identify_failed => {
-                identify_failures = identify_failures.saturating_add(1);
-                reidentify_delay(identify_failures - 1)
-            }
-            GatewayEnd::Resume => reconnect_delay(conn_failures),
+        let attempt = crate::gateway::Attempt {
+            identifying,
+            hello,
+            ready_for: ready.then(|| started.elapsed()),
+            session_lost: end == GatewayEnd::Reidentify,
+            close: session.last_close,
         };
-        conn_failures = conn_failures.saturating_add(1);
+        let wait = backoff.next(&attempt, &mut session);
+        account.stats.update(|s| s.reconnects += 1);
         tx.send(Status(tr!(
             "接続が切れました。{}秒後に再接続します…",
             "Disconnected. Reconnecting in {} seconds…",
@@ -1903,21 +2153,6 @@ enum GatewayEnd {
     Fatal(String),
 }
 
-/// 再接続までの待ち時間。1, 2, 4 … 秒と延ばして 60 秒で止め、同時に大勢がつなぎ直さないよう少しずらす
-fn reconnect_delay(failures: u32) -> Duration {
-    let secs = (1u64 << failures.min(6)).min(60);
-    Duration::from_millis(secs * 1000 + rand::random::<u64>() % 1000)
-}
-
-/// 一からログインし直すまでの待ち時間。Discord の推奨どおり最低 1〜5 秒待ち、
-/// READY まで届かない失敗が続くほど長く待つ（identify は 1 日 1000 回を超えるとトークンが無効にされる）。
-/// 最長 5 分なので、失敗が続いても 1 日 300 回ほどに収まる
-fn reidentify_delay(failures: u32) -> Duration {
-    let floor = 1000 + rand::random::<u64>() % 4000;
-    let backoff = (1u64 << failures.min(9)).min(300) * 1000 + rand::random::<u64>() % 1000;
-    Duration::from_millis(floor.max(backoff))
-}
-
 /// 切断コードごとの扱い（https://discord.com/developers/docs/topics/opcodes-and-status-codes）
 fn close_action(code: u16) -> GatewayEnd {
     match crate::gateway::close_action(code) {
@@ -1941,26 +2176,6 @@ fn close_action(code: u16) -> GatewayEnd {
 }
 
 use Event::Status;
-
-#[allow(clippy::too_many_arguments)]
-async fn gateway_once(
-    service: &crate::service::Service,
-    token: &str,
-    tx: &Tx,
-    out: &mut UnboundedReceiver<Value>,
-    status: &Mutex<MyPresence>,
-    v_tx: &UnboundedSender<VoiceMsg>,
-    session: &mut GatewaySession,
-    ready: &mut bool,
-    hello: &mut bool,
-) -> Result<GatewayEnd> {
-    let url = service.gateway_url();
-    let fluxer = service.is_fluxer();
-    gateway_once_at(
-        &url, fluxer, token, tx, out, status, v_tx, session, ready, hello,
-    )
-    .await
-}
 
 /// gateway = 最初につなぐ所（テストでは手元のサーバー）
 #[allow(clippy::too_many_arguments)]
@@ -1998,6 +2213,7 @@ async fn gateway_once_at(
         Ok(connection) => connection,
         Err(error) => {
             if let Some(crate::gateway::GatewayClosed(code)) = error.downcast_ref() {
+                session.last_close = Some(*code);
                 if *code == 4004 {
                     tx.send(Event::AuthFailed);
                 }
@@ -2028,13 +2244,23 @@ async fn gateway_once_at(
             }
         }),
     };
+    // identify には今の見え方が入っているので、同じ op 3 を続けて送らない
+    if resume.is_none() {
+        session.presence = first["d"].get("presence").cloned();
+    }
+    session.note_sent(first["op"].as_u64().unwrap_or_default());
     // ここはまだハートビートの見張りの外なので、詰まったときに数分待たないよう期限を付ける
     crate::gateway::send_timed(&mut ws, WsMsg::Text(first.to_string().into())).await?;
 
     // コマンド（VC の参加・購読など）は READY / RESUMED のあとに送る。identify の前後に送ると、
     // 認証前として切られたり（4003）、再開の再送より前に古い状態で上書きしたりするため
+    let observer = session.observer.clone();
     let end = crate::gateway::run_session(ws, inflater, period, session, out, true, |frame| {
         let t = frame.t.as_str().unwrap_or("");
+        // 画面が知らせを受けて頼む読み込みより先に、手元のサーバーの中身を新しくする
+        if let (Some(observe), Some(d)) = (&observer, frame.d.as_deref()) {
+            observe(t, d.get());
+        }
         match t {
             "READY" => {
                 *ready = true;
@@ -2080,6 +2306,7 @@ async fn gateway_once_at(
         crate::gateway::SessionEnd::Resume => GatewayEnd::Resume,
         crate::gateway::SessionEnd::Reidentify => GatewayEnd::Reidentify,
         crate::gateway::SessionEnd::Closed(code) => {
+            session.last_close = Some(code);
             if code == 4004 {
                 tx.send(Event::AuthFailed);
             }
@@ -2744,6 +2971,8 @@ struct Target {
     channel_id: String,
     ring: bool,
     connected: bool,
+    /// 頼まれた時刻（スリープ中も進む時計）
+    at: std::time::SystemTime,
 }
 
 async fn voice_task(
@@ -2841,6 +3070,7 @@ async fn voice_task(
                     channel_id,
                     ring,
                     connected: false,
+                    at: crate::gateway::wall_now(),
                 });
             }
             VoiceMsg::Leave => {
@@ -2897,7 +3127,11 @@ async fn voice_task(
                 // 一からログインし直した: 前のセッションの VC の接続は無くなっている
                 connection = None;
                 let Some(t) = &target else { continue };
-                if t.connected {
+                // つながるまでに時間がかかった参加も、忘れたころに勝手に入らない（相手も呼び出さない）よう取りやめる
+                let stale = crate::gateway::wall_now()
+                    .duration_since(t.at)
+                    .is_ok_and(|age| age > crate::gateway::UNSENT_TTL);
+                if t.connected || stale {
                     // 前のセッションごと VC の接続は切れている（Discord 側では古いセッションの状態が消える）。
                     // 入り直しの op 4 は送らない（その間にほかの端末で入っていたら奪ってしまう）
                     if let Some(task) = ringing.take() {
@@ -3203,32 +3437,9 @@ fn path_is_safe(path: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-/// 429 の待ちを覚えるキー。Discord のバケットは主要な ID（チャンネル・サーバー・Webhook）ごとなので、
-/// それ以外の ID（メッセージ・ユーザーなど）と絵文字は一つにまとめる。
-/// そうしないとメッセージごとに別のキーになり、429 の待ちが次のリクエストに効かない
-fn route_key(method: &reqwest::Method, path: &str) -> String {
-    let p = path.split('?').next().unwrap_or(path);
-    let segs: Vec<&str> = p.split('/').collect();
-    let mut out = Vec::with_capacity(segs.len());
-    for (i, seg) in segs.iter().enumerate() {
-        let prev = if i > 0 { segs[i - 1] } else { "" };
-        let major = matches!(prev, "channels" | "guilds" | "webhooks");
-        let id_like = crate::model::is_snowflake(seg);
-        if prev == "reactions" {
-            out.push(":emoji");
-        } else if id_like && !major {
-            out.push(":id");
-        } else {
-            out.push(seg);
-        }
-    }
-    format!("{} {}", method, out.join("/"))
-}
-
 #[cfg(test)]
 mod path_tests {
     use super::*;
-    use reqwest::Method;
 
     #[test]
     fn rejects_paths_that_escape() {
@@ -3239,25 +3450,6 @@ mod path_tests {
         assert!(!path_is_safe("/channels//messages"));
         assert!(!path_is_safe("channels/1"));
         assert!(!path_is_safe("/channels/1\\x"));
-    }
-
-    #[test]
-    fn route_key_groups_minor_ids() {
-        let a = route_key(&Method::POST, "/channels/1/messages/2/ack");
-        let b = route_key(&Method::POST, "/channels/1/messages/3/ack");
-        assert_eq!(a, b);
-        assert_ne!(a, route_key(&Method::POST, "/channels/9/messages/2/ack"));
-        assert_eq!(
-            route_key(
-                &Method::PUT,
-                "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me"
-            ),
-            route_key(&Method::PUT, "/channels/1/messages/5/reactions/x%3A7/@me"),
-        );
-        assert_eq!(
-            route_key(&Method::GET, "/guilds/4/members?limit=1"),
-            "GET /guilds/4/members"
-        );
     }
 }
 
@@ -3376,7 +3568,7 @@ mod tests {
             assert_eq!(result.is_err(), fails);
             if fails {
                 assert!(
-                    matches!(events.try_recv(), Ok(Event::AckFailed { channel_id, message_id }) if channel_id == "c" && message_id == "m")
+                    matches!(events.try_recv(), Ok(Event::AckFailed { channel_id, message_id, refused: false }) if channel_id == "c" && message_id == "m")
                 );
             } else {
                 assert!(
@@ -3400,45 +3592,6 @@ mod tests {
         let _ = release.send(());
         server.join().unwrap();
         assert!(result.unwrap_err().is_timeout());
-    }
-
-    #[test]
-    fn rate_limit_delay_validates_untrusted_values() {
-        assert_eq!(retry_delay(&json!({})).unwrap(), Duration::from_secs(1));
-        assert_eq!(
-            retry_delay(&json!({ "retry_after": 1.5 })).unwrap(),
-            Duration::from_millis(1500)
-        );
-        assert_eq!(
-            retry_delay(&json!({ "retry_after": 0 })).unwrap(),
-            Duration::from_millis(100)
-        );
-        for invalid in [json!(-1), json!(1e100), json!("bad"), json!([])] {
-            assert!(retry_delay(&json!({ "retry_after": invalid })).is_err());
-        }
-    }
-
-    #[test]
-    fn exhausted_bucket_waits_for_reset() {
-        let mut h = reqwest::header::HeaderMap::new();
-        assert_eq!(bucket_exhausted(&h), None);
-        h.insert("x-ratelimit-remaining", "1".parse().unwrap());
-        h.insert("x-ratelimit-reset-after", "2.5".parse().unwrap());
-        assert_eq!(bucket_exhausted(&h), None);
-        h.insert("x-ratelimit-remaining", "0".parse().unwrap());
-        assert_eq!(bucket_exhausted(&h), Some(Duration::from_millis(2500)));
-        h.insert("x-ratelimit-reset-after", "999".parse().unwrap());
-        assert_eq!(bucket_exhausted(&h), None);
-    }
-
-    #[test]
-    fn retry_after_header_is_read_first() {
-        let mut h = reqwest::header::HeaderMap::new();
-        assert_eq!(retry_after_header(&h), None);
-        h.insert(reqwest::header::RETRY_AFTER, "3".parse().unwrap());
-        assert_eq!(retry_after_header(&h), Some(Duration::from_secs(3)));
-        h.insert(reqwest::header::RETRY_AFTER, "-1".parse().unwrap());
-        assert_eq!(retry_after_header(&h), None);
     }
 
     #[tokio::test]
@@ -3479,9 +3632,177 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// 応答を順に返すサーバー。返り値は、届いたリクエストの 1 行目
+    fn scripted_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let server = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 2048];
+                let n = socket.read(&mut request).unwrap();
+                let text = String::from_utf8_lossy(&request[..n]).into_owned();
+                log.lock()
+                    .unwrap()
+                    .push(text.lines().next().unwrap_or("").to_owned());
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (addr, seen, server)
+    }
+
+    fn guarded_api(addr: std::net::SocketAddr) -> (Api, std::sync::mpsc::Receiver<Event>) {
+        let (sender, events) = std::sync::mpsc::channel();
+        let api = Api {
+            base: format!("http://{addr}").into(),
+            cdn: Default::default(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            token: "test".into(),
+            roles: Default::default(),
+            guild_perms: Default::default(),
+            limits: Arc::new(ApiLimits {
+                warn: Some(Tx {
+                    tx: sender,
+                    ctx: crate::wake::Waker::default(),
+                }),
+                ..Default::default()
+            }),
+        };
+        (api, events)
+    }
+
+    /// READY にあるサーバーは REST を使わずに開き、無いサーバーだけ REST で取る
+    #[tokio::test]
+    async fn guilds_from_ready_open_without_rest() {
+        let (addr, seen, server) = scripted_server(vec![
+            ("200 OK", "[]"),
+            ("200 OK", "[]"),
+            ("200 OK", r#"{"roles":[]}"#),
+        ]);
+        let (mut api, events) = guarded_api(addr);
+        let store = Arc::new(guild_store::GuildStore::default());
+        store.apply("READY", &guild_store::tests::ready());
+        let limits = Arc::get_mut(&mut api.limits).unwrap();
+        limits.guilds = Some(store.clone());
+        let tx = limits.warn.clone().unwrap();
+        api.guild_perms.mark_loaded();
+        let visible = |events: &std::sync::mpsc::Receiver<Event>| {
+            events
+                .try_iter()
+                .find_map(|e| match e {
+                    Event::GuildChannels(_, c) => Some(c.len()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        load_guild_channels(&api, &tx, "9", "1".into())
+            .await
+            .unwrap();
+        assert_eq!(visible(&events), 1, "見えないチャンネルは出さない");
+        // ロールが付いて取り直しても、見え方は変わるが通信はしない
+        store.apply(
+            "GUILD_MEMBER_UPDATE",
+            r#"{"guild_id":"1","user":{"id":"9"},"roles":["2"]}"#,
+        );
+        load_guild_channels(&api, &tx, "9", "1".into())
+            .await
+            .unwrap();
+        assert_eq!(visible(&events), 2);
+        assert!(api.cached_roles("1").is_some());
+        assert!(seen.lock().unwrap().is_empty());
+        load_guild_channels(&api, &tx, "9", "3".into())
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn captcha_stops_the_same_action_but_not_others() {
+        let (addr, seen, server) = scripted_server(vec![
+            (
+                "400 Bad Request",
+                r#"{"captcha_key":["captcha-required"],"captcha_rqtoken":"secret"}"#,
+            ),
+            ("200 OK", "[]"),
+        ]);
+        let (api, events) = guarded_api(addr);
+        let send = "/channels/1/messages";
+        let body = json!({ "content": "x" });
+        assert!(api.post(send, &body).await.is_err());
+        // 別のチャンネルあてでも、送信はサーバーに届かない
+        let e = api.post("/channels/2/messages", &body).await.unwrap_err();
+        assert!(matches!(e.downcast_ref(), Some(ApiError::Paused(_))));
+        assert!(compose_reject_reason(&e).unwrap().contains("CAPTCHA"));
+        api.get::<Value>(send).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // 知らせるのは 1 回だけ
+        assert!(matches!(events.try_recv(), Ok(Event::AccountWarning(t)) if !t.contains("secret")));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn account_verification_stops_writes_only() {
+        let (addr, seen, server) = scripted_server(vec![
+            ("403 Forbidden", r#"{"code":40002,"message":"verify"}"#),
+            ("200 OK", "[]"),
+        ]);
+        let (api, events) = guarded_api(addr);
+        assert!(api.post("/invites/a", &json!({})).await.is_err());
+        assert!(api.delete("/channels/1/messages/2").await.is_err());
+        api.get::<Value>("/users/@me/channels").await.unwrap();
+        server.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(matches!(events.try_recv(), Ok(Event::AccountWarning(_))));
+    }
+
+    #[tokio::test]
+    async fn cloudflare_block_stops_everything_but_a_normal_429_is_retried() {
+        let (addr, seen, server) =
+            scripted_server(vec![("429 Too Many Requests", "error code: 1015")]);
+        let (api, _events) = guarded_api(addr);
+        assert!(api.get::<Value>("/users/@me").await.is_err());
+        let started = std::time::Instant::now();
+        assert!(api.get::<Value>("/users/@me/guilds").await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1), "待たずに断る");
+        server.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let (addr, seen, server) = scripted_server(vec![
+            (
+                "429 Too Many Requests",
+                r#"{"retry_after":0.1,"global":false}"#,
+            ),
+            ("200 OK", "{}"),
+        ]);
+        let (api, events) = guarded_api(addr);
+        api.get::<Value>("/users/@me").await.unwrap();
+        server.join().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(events.try_recv().is_err());
+    }
+
     #[test]
     fn http_error_display_hides_body() {
-        let e = HttpError {
+        let e = limiter::HttpError {
             status: 400,
             head: "POST /x: 400 Bad Request".into(),
             body: r#"{"code": 50035, "message": "Invalid Form Body", "captcha_rqtoken": "secret"}"#
@@ -3490,7 +3811,7 @@ mod tests {
         let shown = format!("{e} {e:?}");
         assert!(shown.contains("50035") && shown.contains("Invalid Form Body"));
         assert!(!shown.contains("secret"));
-        let html = HttpError {
+        let html = limiter::HttpError {
             status: 502,
             head: "GET /x: 502 Bad Gateway".into(),
             body: "<html>secret</html>".into(),
@@ -3813,35 +4134,6 @@ mod tests {
         println!("limit={limit}, output_capacity={}", inf.out.capacity());
     }
 
-    /// 本物のゲートウェイに（トークン無しで）つなぎ、圧縮された Hello を展開できるか確かめる。identify は送らない
-    /// cargo test --release live_gateway_hello -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn live_gateway_hello() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let (ws, _) = tokio_tungstenite::connect_async(GATEWAY).await.unwrap();
-            let (mut write, mut read) = ws.split();
-            let mut inf = Inflater::new();
-            let mut binary = false;
-            let hello = loop {
-                let m = read.next().await.unwrap().unwrap();
-                binary |= matches!(m, WsMsg::Binary(_));
-                if let Some(v) = decode_frame(&m, &mut inf).unwrap() {
-                    break v;
-                }
-            };
-            let _ = write.send(WsMsg::Close(None)).await;
-            println!("LIVE binary={binary} hello={hello}");
-            assert!(
-                binary && hello["op"] == 10 && hello["d"]["heartbeat_interval"].as_u64().is_some()
-            );
-        });
-    }
-
     /// 圧縮率と展開にかかる時間
     #[test]
     #[ignore]
@@ -3931,167 +4223,10 @@ mod tests {
         );
     }
 
-    /// 保存済みトークンで実際の REST を測る。gzip なし／ありのクライアントを交互に呼んで同じ条件で比べる
-    /// cargo test --release live_rest_bench -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn live_rest_bench() {
-        let token =
-            std::fs::read_to_string(dirs::config_dir().unwrap().join("riscord").join("token"))
-                .unwrap()
-                .trim()
-                .to_string();
-        let ua = "Mozilla/5.0 (X11; Linux x86_64) riscord/0.1";
-        let plain = Api {
-            base: API.into(),
-            cdn: Default::default(),
-            http: reqwest::Client::builder()
-                .user_agent(ua)
-                .no_gzip()
-                .build()
-                .unwrap(),
-            token: token.clone(),
-            roles: Default::default(),
-            guild_perms: Default::default(),
-            limits: Default::default(),
-        };
-        let gzip = Api {
-            base: API.into(),
-            cdn: Default::default(),
-            http: reqwest::Client::builder().user_agent(ua).build().unwrap(),
-            token,
-            roles: Default::default(),
-            guild_perms: Default::default(),
-            limits: Default::default(),
-        };
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let guilds: Vec<Guild> = gzip.get("/users/@me/guilds").await.unwrap();
-            let dms: Vec<Channel> = gzip.get("/users/@me/channels").await.unwrap();
-            let g = &guilds[0].id;
-            let dm = dms.iter().max_by_key(|c| c.last_id()).unwrap().id.clone();
-            let paths = [
-                ("guilds", "/users/@me/guilds".to_string()),
-                ("dms", "/users/@me/channels".to_string()),
-                ("messages(50)", format!("/channels/{dm}/messages?limit=50")),
-                ("guild channels", format!("/guilds/{g}/channels")),
-            ];
-            let stat = |v: &mut Vec<f64>| {
-                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let n = v.len();
-                format!(
-                    "平均 {:6.1} p50 {:6.1} p95 {:6.1} p99 {:6.1}",
-                    v.iter().sum::<f64>() / n as f64,
-                    v[n / 2],
-                    v[(n * 95 / 100).min(n - 1)],
-                    v[(n * 99 / 100).min(n - 1)]
-                )
-            };
-            let (mut all_p, mut all_g) = (Vec::new(), Vec::new());
-            for (name, path) in &paths {
-                let (mut vp, mut vg) = (Vec::new(), Vec::new());
-                for i in 0..20 {
-                    let order: [(&Api, bool); 2] = if i % 2 == 0 {
-                        [(&plain, false), (&gzip, true)]
-                    } else {
-                        [(&gzip, true), (&plain, false)]
-                    };
-                    for (api, gz) in order {
-                        let t = std::time::Instant::now();
-                        let r = api.request(reqwest::Method::GET, path, None).await.unwrap();
-                        let _ = r.bytes().await.unwrap();
-                        let ms = t.elapsed().as_secs_f64() * 1000.0;
-                        if gz {
-                            vg.push(ms)
-                        } else {
-                            vp.push(ms)
-                        }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
-                }
-                all_p.extend(vp.iter().copied());
-                all_g.extend(vg.iter().copied());
-                println!(
-                    "REST {name:<15} gzipなし {}\n     {:<15} gzipあり {}",
-                    stat(&mut vp),
-                    "",
-                    stat(&mut vg)
-                );
-            }
-            println!("REST 全体 gzipなし n={} {}", all_p.len(), stat(&mut all_p));
-            println!("REST 全体 gzipあり n={} {}", all_g.len(), stat(&mut all_g));
-        });
-    }
-
-    /// 保存済みトークンで identify し、READY までの時間と受信バイト数を測る（オフライン表示で接続）
-    async fn ready_once(url: &str, token: &str) -> (f64, usize, usize, f64) {
-        let t0 = std::time::Instant::now();
-        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        let (mut write, mut read) = ws.split();
-        let mut inf = Inflater::new();
-        let (mut wire, mut json_bytes, mut parse_ms) = (0usize, 0usize, 0.0);
-        let mut identified = false;
-        loop {
-            let m = read.next().await.unwrap().unwrap();
-            wire += m.len();
-            let tp = std::time::Instant::now();
-            let Some(v) = decode_frame(&m, &mut inf).unwrap() else {
-                continue;
-            };
-            parse_ms += tp.elapsed().as_secs_f64() * 1000.0;
-            json_bytes += match &m {
-                WsMsg::Text(t) => t.len(),
-                _ => inf.out.len(),
-            };
-            if !identified {
-                let identify = json!({ "op": 2, "d": { "token": token, "properties": identify_properties(),
-                    "presence": { "status": "invisible", "since": 0, "activities": [], "afk": false }, "compress": false } });
-                write
-                    .send(WsMsg::Text(identify.to_string().into()))
-                    .await
-                    .unwrap();
-                identified = true;
-            }
-            if v["t"] == "READY" {
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let _ = write.send(WsMsg::Close(None)).await;
-                return (ms, wire, json_bytes, parse_ms);
-            }
-        }
-    }
-
-    /// cargo test --release live_gateway_ready -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn live_gateway_ready() {
-        let token =
-            std::fs::read_to_string(dirs::config_dir().unwrap().join("riscord").join("token"))
-                .unwrap()
-                .trim()
-                .to_string();
-        let plain_url = "wss://gateway.discord.gg/?v=10&encoding=json";
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            for i in 0..2 {
-                for (name, url) in if i == 0 { [("圧縮なし", plain_url), ("zlib-stream", GATEWAY)] } else { [("zlib-stream", GATEWAY), ("圧縮なし", plain_url)] } {
-                    let (ms, wire, json_bytes, parse) = ready_once(url, &token).await;
-                    println!("READY {name:<11} 接続〜READY {ms:7.1} ms  受信 {:6} KB (JSON {:6} KB)  展開+解析 {parse:.1} ms", wire / 1024, json_bytes / 1024);
-                    tokio::time::sleep(Duration::from_secs(6)).await;
-                }
-            }
-        });
-    }
-
     #[test]
     fn role_cache_expires() {
         let api = Api {
-            base: API.into(),
+            base: "http://127.0.0.1:9".into(),
             cdn: Default::default(),
             http: reqwest::Client::new(),
             token: String::new(),
@@ -4120,7 +4255,7 @@ mod tests {
     #[test]
     fn role_cache_keeps_guilds_separate_and_replaces_entries() {
         let api = Api {
-            base: API.into(),
+            base: "http://127.0.0.1:9".into(),
             cdn: Default::default(),
             http: reqwest::Client::new(),
             token: String::new(),
@@ -4290,6 +4425,8 @@ mod tests {
         assert_eq!(ops[1], ListOp::Delete { index: 2 });
         assert_eq!(ops[2], ListOp::Invalidate { range: [100, 199] });
     }
+
+    use crate::gateway::{reconnect_delay, reidentify_delay};
 
     #[test]
     fn reidentify_waits_longer_while_it_keeps_failing() {
@@ -4601,11 +4738,11 @@ mod tests {
     #[test]
     fn profile_errors_are_explained() {
         let err = |status: u16, body: &str| {
-            anyhow::Error::new(HttpError {
+            anyhow::Error::new(ApiError::Http(limiter::HttpError {
                 status,
                 head: format!("PATCH /users/@me: {status}"),
                 body: body.into(),
-            })
+            }))
         };
         assert!(
             profile_error_text(&err(400, r#"{"captcha_key": ["captcha-required"]}"#))
@@ -4626,11 +4763,11 @@ mod tests {
     #[test]
     fn compose_rejections_are_explained() {
         let err = |status: u16, body: &str| {
-            anyhow::Error::new(HttpError {
+            anyhow::Error::new(ApiError::Http(limiter::HttpError {
                 status,
                 head: format!("POST /channels/1/messages: {status}"),
                 body: body.into(),
-            })
+            }))
         };
         assert_eq!(
             compose_reject_reason(&err(413, "")).as_deref(),
@@ -4839,100 +4976,9 @@ mod tests {
             }
         }
     }
-
-    /// 保存済みトークンで（オフライン表示で）つなぎ、届くイベントの種類・量と、受信処理の時間を
-    /// 従来（全体を Value に）と dispatch_raw で比べる
-    /// LIVE_SECS=60 cargo test --release live_gateway_event_mix -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn live_gateway_event_mix() {
-        let token =
-            std::fs::read_to_string(dirs::config_dir().unwrap().join("riscord").join("token"))
-                .unwrap()
-                .trim()
-                .to_string();
-        let secs: u64 = std::env::var("LIVE_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(60);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let texts: Vec<String> = rt.block_on(async {
-            let (ws, _) = tokio_tungstenite::connect_async(GATEWAY).await.unwrap();
-            let (mut write, mut read) = ws.split();
-            let mut inf = Inflater::new();
-            let mut texts = Vec::new();
-            let end = tokio::time::Instant::now() + Duration::from_secs(secs);
-            let mut identified = false;
-            let mut hb = tokio::time::interval(Duration::from_secs(40));
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(end) => break,
-                    _ = hb.tick(), if identified => { write.send(WsMsg::Text(json!({"op": 1, "d": null}).to_string().into())).await.unwrap(); }
-                    m = read.next() => {
-                        let m = m.unwrap().unwrap();
-                        let text = match &m {
-                            WsMsg::Text(t) => t.to_string(),
-                            WsMsg::Binary(b) => match inf.push(b).unwrap() { Some(t) => t.to_string(), None => continue },
-                            _ => continue,
-                        };
-                        texts.push(text);
-                        if !identified {
-                            let identify = json!({ "op": 2, "d": { "token": token, "properties": identify_properties(),
-                                "presence": { "status": "invisible", "since": 0, "activities": [], "afk": false }, "compress": false } });
-                            write.send(WsMsg::Text(identify.to_string().into())).await.unwrap();
-                            identified = true;
-                        }
-                    }
-                }
-            }
-            let _ = write.send(WsMsg::Close(None)).await;
-            texts
-        });
-        let mut kinds: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
-        for t in &texts {
-            let v: Value = serde_json::from_str(t).unwrap();
-            let k = v["t"]
-                .as_str()
-                .map(String::from)
-                .unwrap_or_else(|| format!("op{}", v["op"]));
-            let e = kinds.entry(k).or_default();
-            e.0 += 1;
-            e.1 += t.len();
-        }
-        println!(
-            "LIVE {secs} 秒で {} 件・{} KB",
-            texts.len(),
-            texts.iter().map(String::len).sum::<usize>() / 1024
-        );
-        for (k, (n, b)) in &kinds {
-            println!("  {k:<28} {n:6} 件 {:8} KB 使う={}", b / 1024, handles(k));
-        }
-        let s = sink();
-        for raw in [false, true, false, true] {
-            let start = std::time::Instant::now();
-            for t in &texts {
-                if raw {
-                    let f: GatewayFrame = serde_json::from_str(t).unwrap();
-                    if f.op.as_u64() == Some(0) {
-                        dispatch_raw(f.t.as_str().unwrap_or(""), f.d.as_deref(), &s.tx, &s.v_tx);
-                    }
-                } else {
-                    let v: Value = serde_json::from_str(t).unwrap();
-                    if v["op"].as_u64() == Some(0) {
-                        let (t, d) = split_payload(v);
-                        dispatch(&t, d, &s.tx, &s.v_tx);
-                    }
-                }
-                s.rx.try_iter().for_each(drop);
-            }
-            println!(
-                "LIVE 全件の解析+dispatch {}: {:.2} ms",
-                if raw { "dispatch_raw" } else { "Value全体  " },
-                start.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-    }
 }
+
+#[cfg(test)]
+mod mock;
+#[cfg(test)]
+mod traffic_tests;

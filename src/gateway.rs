@@ -53,7 +53,8 @@ pub(crate) async fn connect_and_hello(
 ) -> Result<(Socket, crate::inflate::Inflater, Duration)> {
     let (mut socket, _) = tokio::time::timeout(
         Duration::from_secs(30),
-        tokio_tungstenite::connect_async(url),
+        // 小さいコマンドやハートビートを溜めずにすぐ送る（Nagle を切る）
+        tokio_tungstenite::connect_async_with_config(url, None, true),
     )
     .await
     .context("Gateway connection timed out")??;
@@ -126,6 +127,19 @@ fn important_command(command: &serde_json::Value) -> bool {
 const WAKE_CHECK: Duration = Duration::from_secs(5);
 const WAKE_JUMP: Duration = Duration::from_secs(10);
 
+/// 今の実時計。テストではずらしてスリープ明けを真似る
+pub(crate) fn wall_now() -> std::time::SystemTime {
+    #[cfg(test)]
+    let now = std::time::SystemTime::now() + SLEPT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let now = std::time::SystemTime::now();
+    now
+}
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SLEPT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
 /// これより大きいフレームは、ワーカーを手放してから展開・解析する
 const HEAVY_FRAME: usize = 256 * 1024;
 
@@ -146,6 +160,17 @@ pub(crate) async fn send_timed(socket: &mut Socket, msg: Message) -> Result<()> 
     Ok(())
 }
 
+/// つなぎ直す前に、今の接続を閉じる。1000・1001 で閉じると再開できなくなるので、別のコードを使う
+async fn abandon(socket: &mut Socket) {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    let frame = CloseFrame {
+        code: 4000.into(),
+        reason: "".into(),
+    };
+    // 相手が応答しないこともあるので、長くは待たない（そのあと接続ごと捨てる）
+    let _ = tokio::time::timeout(Duration::from_secs(2), socket.close(Some(frame))).await;
+}
+
 /// Drive outbound messages, heartbeats and gateway frames for either client.
 pub(crate) async fn run_session(
     mut socket: Socket,
@@ -156,7 +181,24 @@ pub(crate) async fn run_session(
     wait_until_ready: bool,
     mut dispatch: impl FnMut(&GatewayFrame),
 ) -> Result<SessionEnd> {
-    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    // 最初の 1 回だけ、周期の中のばらばらな所で打つ（Discord の指定。大勢が同時につなぎ直したときのため）。
+    // テストでは決まった時刻に打つ
+    let jitter = if cfg!(test) {
+        1.0
+    } else {
+        rand::random::<f64>()
+    };
+    let mut heartbeat =
+        tokio::time::interval_at(tokio::time::Instant::now() + period.mul_f64(jitter), period);
+    session.last_subscription = None;
+    if let Some((data, _)) = session.unconfirmed_presence.take() {
+        // identify なら今の状態が入っているので、送り直すのは再開のときだけ
+        if session.resumable().is_some() {
+            session.presence = None;
+            let command = serde_json::json!({"op": 3, "d": data});
+            session.keep_unsent(tokio::time::Instant::now(), command);
+        }
+    }
     // スリープから戻ったときに、取りこぼした分をまとめて打たない（ACK を待たずに切断扱いになるため）
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut acknowledged = true;
@@ -165,7 +207,7 @@ pub(crate) async fn run_session(
     // それを待たずにすぐ打ち、短い時間で ACK を確かめる
     let mut wake_check = tokio::time::interval(WAKE_CHECK);
     wake_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_check = (std::time::SystemTime::now(), tokio::time::Instant::now());
+    let mut last_check = (wall_now(), tokio::time::Instant::now());
     let mut ack_deadline: Option<tokio::time::Instant> = None;
     let mut ready = false;
     let mut commands_open = true;
@@ -188,6 +230,9 @@ pub(crate) async fn run_session(
                 if is_voice_state(&command) && at.elapsed() > UNSENT_TTL {
                     continue;
                 }
+                if session.already_sent(&command) {
+                    continue;
+                }
                 // 送る形に直す（Fluxer）。送り損ねたら直す前の形で溜め直す
                 let wire = match session.outgoing {
                     Some(f) => match f(command.clone()) {
@@ -201,6 +246,7 @@ pub(crate) async fn run_session(
                     session.keep_unsent(at, command);
                     return Err(e);
                 }
+                session.sent(&command);
             }
             command = commands.recv(), if commands_open => {
                 match command {
@@ -210,10 +256,11 @@ pub(crate) async fn run_session(
                 }
             }
             _ = tokio::time::sleep_until(ack_deadline.unwrap_or_else(tokio::time::Instant::now)), if ack_deadline.is_some() => {
+                abandon(&mut socket).await;
                 bail!("Gateway heartbeat timed out after wake");
             }
             _ = wake_check.tick() => {
-                let now = (std::time::SystemTime::now(), tokio::time::Instant::now());
+                let now = (wall_now(), tokio::time::Instant::now());
                 let wall = now.0.duration_since(last_check.0).unwrap_or_default();
                 let mono = now.1.duration_since(last_check.1);
                 last_check = now;
@@ -222,13 +269,18 @@ pub(crate) async fn run_session(
                     ack_deadline = Some(now.1 + WAKE_ACK_TIMEOUT);
                     heartbeat.reset();
                     limit.record();
+                    session.note_sent(1);
                     send_timed(&mut socket, Message::Text(serde_json::json!({"op":1,"d":session.seq}).to_string().into())).await?;
                 }
             }
             _ = heartbeat.tick(), if ack_deadline.is_none() => {
-                if !acknowledged { bail!("Gateway heartbeat timed out"); }
+                if !acknowledged {
+                    abandon(&mut socket).await;
+                    bail!("Gateway heartbeat timed out");
+                }
                 acknowledged = false;
                 limit.record();
+                session.note_sent(1);
                 send_timed(&mut socket, Message::Text(serde_json::json!({"op":1,"d":session.seq}).to_string().into())).await?;
             }
             frame = socket.next() => {
@@ -261,12 +313,22 @@ pub(crate) async fn run_session(
                     Opcode::Heartbeat => {
                         // 頼まれた分も 60 秒あたりの送信回数に入れる
                         limit.record();
+                        session.note_sent(1);
                         send_timed(&mut socket, Message::Text(serde_json::json!({"op":1,"d":session.seq}).to_string().into())).await?
                     }
-                    Opcode::Reconnect => return Ok(SessionEnd::Resume),
-                    Opcode::InvalidSession => return Ok(if frame.d.as_deref().is_some_and(|d| d.get().trim() == "true") { SessionEnd::Resume } else { SessionEnd::Reidentify }),
+                    Opcode::Reconnect => {
+                        abandon(&mut socket).await;
+                        return Ok(SessionEnd::Resume);
+                    }
+                    Opcode::InvalidSession => {
+                        abandon(&mut socket).await;
+                        return Ok(if frame.d.as_deref().is_some_and(|d| d.get().trim() == "true") { SessionEnd::Resume } else { SessionEnd::Reidentify });
+                    }
                     Opcode::HeartbeatAck => {
                         acknowledged = true;
+                        if session.unconfirmed_presence.as_ref().is_some_and(|(_, beaten)| *beaten) {
+                            session.unconfirmed_presence = None;
+                        }
                         if ack_deadline.is_some() { heartbeat.reset(); }
                         ack_deadline = None;
                     }
@@ -300,6 +362,11 @@ pub(crate) fn is_discord_gateway_url(url: &str) -> bool {
             .is_some_and(|sub| !sub.is_empty() && sub.split('.').all(|l| !l.is_empty()))
 }
 
+/// Discord へ送った op を受け取る（回数の記録用）
+pub(crate) type SendHook = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+/// 届いたイベントの種類と中身（JSON）を受け取る
+pub(crate) type Observer = std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct GatewaySession {
     pub id: Option<String>,
@@ -311,12 +378,24 @@ pub(crate) struct GatewaySession {
     pub pending: std::collections::VecDeque<(tokio::time::Instant, serde_json::Value)>,
     /// close_command を受け取った（ログアウト）。つなぎ直さない
     pub closing: bool,
+    /// 直前の接続が閉じられたときのコード（通信の記録用）
+    pub last_close: Option<u16>,
+    /// イベントを画面へ渡す前に呼ぶ（デスクトップだけ）
+    pub observer: Option<Observer>,
     /// 送る直前にコマンドを書き換える（Fluxer へ Discord の形のコマンドを送るとき）。None を返したら送らない
     pub outgoing: Option<fn(serde_json::Value) -> Option<serde_json::Value>>,
+    pub on_send: Option<SendHook>,
+    /// Discord に伝えてある自分の見え方（identify か op 3 の d）。同じものは送り直さない
+    pub presence: Option<serde_json::Value>,
+    /// 送ったあと、まだ相手が生きていると確かめられていない op 3（中身と、そのあとハートビートを打ったか）。
+    /// 切れかけの接続に書いたものは届いていないので、再開したら送り直す
+    pub unconfirmed_presence: Option<(serde_json::Value, bool)>,
+    /// この接続で最後に送った購読（op 37）
+    pub last_subscription: Option<serde_json::Value>,
 }
 
 /// 溜めておいた op 4 を送ってよい時間。これより古いと、その間に VC から外されていても入り直してしまう
-const UNSENT_TTL: Duration = Duration::from_secs(30);
+pub(crate) const UNSENT_TTL: Duration = Duration::from_secs(30);
 
 /// 1 接続で 60 秒あたりに送ってよい回数。Discord の上限は 120 で、超えると 4008 で切られる。
 /// ハートビートはこの数に入れたうえで止めないので、少し余らせておく
@@ -379,6 +458,38 @@ fn subscribed_guilds(
 }
 
 impl GatewaySession {
+    pub fn note_sent(&mut self, op: u64) {
+        if let (1, Some((_, beaten))) = (op, &mut self.unconfirmed_presence) {
+            *beaten = true;
+        }
+        if let Some(hook) = &self.on_send {
+            hook(op);
+        }
+    }
+
+    /// 直前に送ったものと同じで、送り直しても何も変わらないか
+    fn already_sent(&self, command: &serde_json::Value) -> bool {
+        let last = match command["op"].as_u64() {
+            Some(3) => &self.presence,
+            Some(37) => &self.last_subscription,
+            _ => return false,
+        };
+        last.as_ref() == Some(&command["d"])
+    }
+
+    fn sent(&mut self, command: &serde_json::Value) {
+        let op = command["op"].as_u64().unwrap_or_default();
+        self.note_sent(op);
+        match op {
+            3 => {
+                self.presence = Some(command["d"].clone());
+                self.unconfirmed_presence = Some((command["d"].clone(), false));
+            }
+            37 => self.last_subscription = Some(command["d"].clone()),
+            _ => {}
+        }
+    }
+
     /// 送れなかったコマンドを、つなぎ直したあとに送れるよう先頭へ戻す。
     /// VC の状態・自分の見え方（presence）・購読も持ち越す。ただし同じ意味の新しいものが
     /// もう溜まっていれば、古い方は戻さない（queue と同じ考え方）
@@ -469,10 +580,14 @@ impl GatewaySession {
         let pending = std::mem::take(&mut self.pending);
         let closing = self.closing;
         let outgoing = self.outgoing;
+        let observer = self.observer.take();
+        let on_send = self.on_send.take();
         *self = GatewaySession {
             pending,
             closing,
             outgoing,
+            observer,
+            on_send,
             ..Default::default()
         };
     }
@@ -492,8 +607,98 @@ pub(crate) enum CloseAction {
 pub(crate) fn close_action(code: u16) -> CloseAction {
     match code {
         4004 | 4010..=4014 => CloseAction::Fatal,
-        4007 | 4009 => CloseAction::Reidentify,
+        // 4003 はセッションが無効になった、4007 は連番が違う、4009 は期限切れ
+        4003 | 4007 | 4009 => CloseAction::Reidentify,
         _ => CloseAction::Resume,
+    }
+}
+
+/// これより長くつながっていたら、安定していたとみなす
+pub(crate) const STABLE_CONNECTION: Duration = Duration::from_secs(60);
+/// 送りすぎで切られた（4008）あとに待つ最短の時間（Discord が数える 60 秒が過ぎるまで）
+const RATE_LIMITED_WAIT: Duration = Duration::from_secs(60);
+/// 続けてこの回数失敗したら、再開用の接続先・セッションをあきらめる
+const RESUME_ATTEMPTS: u32 = 3;
+
+/// 再接続までの待ち時間。1, 2, 4 … 秒と延ばして 60 秒で止め、同時に大勢がつなぎ直さないよう少しずらす
+pub(crate) fn reconnect_delay(failures: u32) -> Duration {
+    let secs = (1u64 << failures.min(6)).min(60);
+    Duration::from_millis(secs * 1000 + rand::random::<u64>() % 1000)
+}
+
+/// 一からログインし直すまでの待ち時間。Discord の推奨どおり最低 1〜5 秒待ち、
+/// READY まで届かない失敗が続くほど長く待つ（identify は 1 日 1000 回を超えるとトークンが無効にされる）。
+/// 最長 5 分なので、失敗が続いても 1 日 300 回ほどに収まる
+pub(crate) fn reidentify_delay(failures: u32) -> Duration {
+    let floor = 1000 + rand::random::<u64>() % 4000;
+    let backoff = (1u64 << failures.min(9)).min(300) * 1000 + rand::random::<u64>() % 1000;
+    Duration::from_millis(floor.max(backoff))
+}
+
+/// 終わった接続の様子
+#[derive(Default)]
+pub(crate) struct Attempt {
+    /// 再開ではなく identify を送る接続だった
+    pub identifying: bool,
+    pub hello: bool,
+    /// READY / RESUMED まで届いたなら、つながっていた時間
+    pub ready_for: Option<Duration>,
+    /// 再開できないと言われた
+    pub session_lost: bool,
+    pub close: Option<u16>,
+}
+
+/// つなぎ直すまでの待ち時間。安定してつながるまで延ばし続ける
+/// （Hello や READY の直後に切られ続けても、短い間隔で繰り返さない）
+#[derive(Default)]
+pub(crate) struct Backoff {
+    connects: u32,
+    /// identify が READY まで行かなかった・セッションを失った回数
+    identifies: u32,
+    /// Hello までは届くのに、再開できなかった回数
+    resumes: u32,
+    /// 再開用の接続先に Hello まで届かなかった回数
+    urls: u32,
+}
+impl Backoff {
+    /// 次につなぐまでの時間。再開をあきらめるときは session を空にする
+    pub fn next(&mut self, a: &Attempt, session: &mut GatewaySession) -> Duration {
+        if a.ready_for.is_some_and(|d| d >= STABLE_CONNECTION) {
+            *self = Self::default();
+        }
+        if a.hello {
+            self.urls = 0;
+        } else if !a.identifying && session.resume_url.is_some() {
+            // 再開用の接続先がなくなった（長いスリープの間にノードが外れたなど）なら、既定の接続先で再開する
+            self.urls += 1;
+            if self.urls >= RESUME_ATTEMPTS {
+                session.resume_url = None;
+                self.urls = 0;
+            }
+        }
+        let mut lost = a.session_lost;
+        if a.ready_for.is_some() {
+            self.resumes = 0;
+        } else if !a.identifying && a.hello {
+            self.resumes += 1;
+            lost |= self.resumes >= RESUME_ATTEMPTS;
+        }
+        if lost {
+            self.resumes = 0;
+            session.reset_keeping_unsent();
+        }
+        let wait = if lost || (a.identifying && a.hello && a.ready_for.is_none()) {
+            self.identifies = self.identifies.saturating_add(1);
+            reidentify_delay(self.identifies - 1)
+        } else {
+            reconnect_delay(self.connects)
+        };
+        self.connects = self.connects.saturating_add(1);
+        if a.close == Some(4008) {
+            wait.max(RATE_LIMITED_WAIT)
+        } else {
+            wait
+        }
     }
 }
 

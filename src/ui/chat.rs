@@ -248,7 +248,7 @@ impl Root {
             .filter(|_| !side && !self.app.hide_dm_profile && self.app.screen_w > 980.0)
         {
             let key = net::profile_key(&u.id, None);
-            if !self.app.profiles.contains_key(&key) {
+            if !self.app.profiles.contains_key(&key) && self.app.dm_profile_due(&u.id) {
                 self.app.profiles.insert(key.clone(), ProfileState::Loading);
                 self.app.send(Cmd::LoadProfile {
                     user_id: u.id.clone(),
@@ -378,6 +378,7 @@ impl Root {
         v.extend(self.voice_invite_dialog(cx));
         v.extend(self.voice_activity_dialog(cx));
         v.extend(self.leave_dialog(cx));
+        v.extend(self.split_dialog(cx));
         v.extend(self.support_dialog(cx));
         v.extend(self.join_server_dialog(cx));
         if self.app.settings_open {

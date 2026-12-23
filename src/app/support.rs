@@ -80,6 +80,7 @@ impl App {
         self.join_server.error = false;
         self.join_server.error_detail = None;
         self.join_server.failed_code = Some(code.clone());
+        self.note_risky(safety::RiskyAction::Join, 1);
         self.join_server.request = Some(self.api(net::ApiCall::AcceptInvite(code)));
     }
 
@@ -101,10 +102,8 @@ impl App {
 
 #[derive(Default)]
 pub struct Support {
-    /// このログインで、もう招待を調べ始めた
+    /// このログインで、もう聞いたか確かめた
     checked: bool,
-    /// 招待を調べている要求（GetInvite）
-    lookup: Option<u64>,
     /// 参加している要求（AcceptInvite）
     join: Option<u64>,
     /// 参加するか聞いているサーバーの名前（Some のあいだ確認を出す）
@@ -114,54 +113,39 @@ pub struct Support {
 }
 
 impl Support {
-    /// ログインし直したとき。次にサーバー一覧が届いたらまた調べる
+    /// ログインし直したとき。次にサーバー一覧が届いたらまた確かめる
     pub fn reset_check(&mut self) {
         self.checked = false;
     }
 }
 
 impl App {
-    /// サーバー一覧が届いたとき。「もう表示しない」でなければ招待を調べる（Discord だけ・ログインごとに一度）
+    /// サーバー一覧が届いたとき。未参加で「もう表示しない」でなければ、参加するか聞く
+    /// （Discord だけ・ログインごとに一度）。手元の一覧だけで判断し、Discord には問い合わせない
     pub(super) fn support_check(&mut self) {
-        if cfg!(test)
-            || crate::demo::enabled()
-            || self.service.is_fluxer()
+        if cfg!(test) || crate::demo::enabled() {
+            return;
+        }
+        self.support_ask();
+    }
+
+    fn support_ask(&mut self) {
+        if self.service.is_fluxer()
             || self.settings.support_prompt_dismissed
-            || self.support.checked
+            || std::mem::replace(&mut self.support.checked, true)
+            || self.guilds.iter().any(|g| g.id == SUPPORT_GUILD_ID)
         {
             return;
         }
-        self.support.checked = true;
-        self.support.lookup = Some(self.api(net::ApiCall::GetInvite(SUPPORT_INVITE.into())));
+        self.support.prompt = Some("Riscord".into());
+        self.support.dont_show_again = false;
     }
 
     pub(super) fn is_support_request(&self, id: u64) -> bool {
-        self.support.lookup == Some(id) || self.support.join == Some(id)
+        self.support.join == Some(id)
     }
 
-    pub(super) fn support_result(&mut self, id: u64, result: Result<serde_json::Value, String>) {
-        if self.support.lookup == Some(id) {
-            self.support.lookup = None;
-            // 調べられなかったら聞かない（次にログインしたときにまた調べる）
-            let v = match result {
-                Ok(v) => v,
-                Err(e) => {
-                    // 招待が無効になっていると案内が誰にも出なくなるので、気づけるように残す
-                    eprintln!("サポートサーバーの招待を調べられませんでした: {e}");
-                    return;
-                }
-            };
-            let Some(gid) = v["guild"]["id"].as_str() else {
-                return;
-            };
-            // もう入っていれば聞かない
-            if !self.guilds.iter().any(|g| g.id == gid) {
-                let name = v["guild"]["name"].as_str().unwrap_or("Riscord").to_owned();
-                self.support.prompt = Some(name);
-                self.support.dont_show_again = false;
-            }
-            return;
-        }
+    pub(super) fn support_result(&mut self, result: Result<serde_json::Value, String>) {
         self.support.join = None;
         match result {
             Ok(_) => self.show_toast(tr!(
@@ -203,6 +187,7 @@ impl App {
             return;
         }
         if self.support.join.is_none() {
+            self.note_risky(safety::RiskyAction::Join, 1);
             self.support.join = Some(self.api(net::ApiCall::AcceptInvite(SUPPORT_INVITE.into())));
         }
     }
@@ -263,15 +248,10 @@ mod tests {
         assert!(invite_code(&fluxer, "https://discord.gg/abc").is_none());
     }
 
-    fn invite(gid: &str) -> serde_json::Value {
-        serde_json::json!({ "code": SUPPORT_INVITE, "guild": { "id": gid, "name": "Riscord" } })
-    }
-
     #[test]
     fn decline_without_checkbox_asks_again() {
         let mut app = App::default();
-        app.support.lookup = Some(1);
-        app.support_result(1, Ok(invite("42")));
+        app.support_ask();
         assert_eq!(app.support.prompt.as_deref(), Some("Riscord"));
         assert!(!app.support.dont_show_again);
 
@@ -281,16 +261,14 @@ mod tests {
 
         // 次のログインでまた聞く
         app.support.reset_check();
-        app.support.lookup = Some(2);
-        app.support_result(2, Ok(invite("42")));
+        app.support_ask();
         assert_eq!(app.support.prompt.as_deref(), Some("Riscord"));
     }
 
     #[test]
     fn decline_with_checkbox_stops_asking() {
         let mut app = App::default();
-        app.support.lookup = Some(1);
-        app.support_result(1, Ok(invite("42")));
+        app.support_ask();
         app.support.dont_show_again = true;
         app.support_decline();
         assert!(app.support.prompt.is_none());
@@ -300,8 +278,7 @@ mod tests {
     #[test]
     fn join_does_not_dismiss() {
         let mut app = App::default();
-        app.support.lookup = Some(1);
-        app.support_result(1, Ok(invite("42")));
+        app.support_ask();
         app.support.dont_show_again = true;
         app.support_join();
         assert!(app.support.prompt.is_none());
@@ -312,10 +289,12 @@ mod tests {
     fn members_are_not_asked() {
         let mut app = App::default();
         app.guilds.push(
-            serde_json::from_value(serde_json::json!({ "id": "42", "name": "Riscord" })).unwrap(),
+            serde_json::from_value(
+                serde_json::json!({ "id": SUPPORT_GUILD_ID, "name": "Riscord" }),
+            )
+            .unwrap(),
         );
-        app.support.lookup = Some(1);
-        app.support_result(1, Ok(invite("42")));
+        app.support_ask();
         assert!(app.support.prompt.is_none());
         assert!(!app.settings.support_prompt_dismissed);
     }
@@ -336,13 +315,22 @@ mod tests {
         assert!(app.support.join.is_none());
     }
 
+    /// 参加するか聞くだけでは通信せず、押されたときだけ招待を受ける
     #[test]
-    fn failed_lookup_does_not_ask() {
+    fn asking_sends_nothing_until_the_user_joins() {
         let mut app = App::default();
-        app.support.lookup = Some(1);
-        app.support_result(1, Err("GET /invites/x: 500".into()));
-        assert!(app.support.prompt.is_none());
-        assert!(!app.settings.support_prompt_dismissed);
+        let (_events, ev) = std::sync::mpsc::channel();
+        let (cmd, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.backend = Some(Backend { cmd, ev });
+        app.support_ask();
+        assert!(app.support.prompt.is_some());
+        assert!(rx.try_recv().is_err());
+        app.support_join();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Cmd::Api { call: net::ApiCall::AcceptInvite(code), .. }) if code == SUPPORT_INVITE
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

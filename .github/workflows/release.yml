@@ -164,6 +164,9 @@ jobs:
     permissions:
       contents: write
     needs: [build, test]
+    # 実行環境が割り当てられず打ち切られたジョブは continue-on-error では救われず、build 全体が cancelled になる。
+    # それでも公開へ進み、必須のファイルがそろっているかは下の「Check required assets」で確かめる
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.build.result != 'failure' }}
     runs-on: ubuntu-24.04
     # 自動更新の署名鍵を使うジョブ。environment「release」で保護（承認者・タグの制限）をかけられるようにする
     environment: release
@@ -191,6 +194,18 @@ jobs:
         with:
           path: out
           merge-multiple: true
+
+      # x64 版が欠けていたらリリースしない
+      - name: Check required assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for asset in riscord-windows-x64.exe riscord-linux-x64; do
+            if [ ! -s "out/$asset" ]; then
+              echo "::error::$asset がないのでリリースしません"
+              exit 1
+            fi
+          done
 
       - name: Sign update assets
         shell: bash
